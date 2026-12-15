@@ -129,6 +129,7 @@ export default function OrdersView({
   const [vanCart, setVanCart] = useState<any[]>([]);
   const [vanItemSearch, setVanItemSearch] = useState('');
   const [isVanGiftMode, setIsVanGiftMode] = useState(false);
+  const [isSubmittingVanSale, setIsSubmittingVanSale] = useState(false);
 
   // Simple Debt Pay Modal state
   const [isSimpleDebtModalOpen, setIsSimpleDebtModalOpen] = useState(false);
@@ -1290,33 +1291,63 @@ export default function OrdersView({
         await syncCashvanSaleInventoryEdit(targetVanName, editingSale.items || [], sanitizedItems, items);
       }
 
+      const nextInvTrimmed = editSaleInvoiceNo.trim();
+      const nextIsWithReceipt = nextInvTrimmed !== ''
+        ? true
+        : (editingSale.withReceipt === false || editingSale.receiptMode === 'without_receipt' ? false : undefined);
+      const nextReceiptMode = nextIsWithReceipt === false ? 'without_receipt' : (nextInvTrimmed !== '' ? 'with_receipt' : editingSale.receiptMode);
+
       await updateDoc(doc(db, 'cashvan_sales', editingSale.id), {
         marketName: editSaleMarketName.trim(),
         totalAmount,
         totalProfit,
         paymentType: editSalePaymentType,
-        invoiceNo: editSaleInvoiceNo.trim(),
-        invoiceId: editSaleInvoiceNo.trim(),
+        invoiceNo: nextInvTrimmed,
+        invoiceId: nextInvTrimmed,
+        ...(nextIsWithReceipt !== undefined ? { withReceipt: nextIsWithReceipt } : {}),
+        ...(nextReceiptMode ? { receiptMode: nextReceiptMode } : {}),
         items: sanitizedItems,
         lastEditedAt: Date.now(),
         lastEditedBy: repName || 'کاشڤان'
       });
 
       const inv = editingSale.invoiceNo || editingSale.invoiceId;
+      const seenTxIds = new Set<string>();
+      const txDocsToUpdate: Array<{ id: string }> = [];
+
       if (inv) {
         const qTr = query(collection(db, 'transactions'), where('invoiceNo', '==', inv));
         const snapTr = await getDocs(qTr);
-        for (const d of snapTr.docs) {
-          await updateDoc(doc(db, 'transactions', d.id), {
-            amount: totalAmount,
-            relatedEntityId: editSaleMarketName.trim(),
-            type: editSalePaymentType === 'cash' ? 'cash' : 'debt',
-            invoiceNo: editSaleInvoiceNo.trim(),
-            description: editSalePaymentType === 'cash'
-              ? `نەقدی فرۆشتنی کاشڤان (${editingSale.cashvanName}) بۆ (${editSaleMarketName.trim()})`
-              : `قەرزی فرۆشتنی کاشڤان (${editingSale.cashvanName}) بۆ (${editSaleMarketName.trim()})`
-          });
+        snapTr.docs.forEach(d => {
+          if (!seenTxIds.has(d.id)) {
+            seenTxIds.add(d.id);
+            txDocsToUpdate.push({ id: d.id });
+          }
+        });
+      }
+
+      const qBySaleId = query(collection(db, 'transactions'), where('saleId', '==', editingSale.id));
+      const snapBySaleId = await getDocs(qBySaleId);
+      snapBySaleId.docs.forEach(d => {
+        if (!seenTxIds.has(d.id)) {
+          seenTxIds.add(d.id);
+          txDocsToUpdate.push({ id: d.id });
         }
+      });
+
+      const withoutReceiptTag = nextReceiptMode === 'without_receipt' ? ' (بێ وەسڵ)' : '';
+      for (const d of txDocsToUpdate) {
+        await updateDoc(doc(db, 'transactions', d.id), {
+          amount: totalAmount,
+          relatedEntityId: editSaleMarketName.trim(),
+          type: editSalePaymentType === 'cash' ? 'cash' : 'debt',
+          invoiceNo: nextInvTrimmed,
+          withoutReceipt: nextReceiptMode === 'without_receipt',
+          ...(nextReceiptMode ? { receiptMode: nextReceiptMode } : {}),
+          description: (editSalePaymentType === 'cash'
+            ? `نەقدی فرۆشتنی کاشڤان (${editingSale.cashvanName}) بۆ (${editSaleMarketName.trim()})`
+            : `قەرزی فرۆشتنی کاشڤان (${editingSale.cashvanName}) بۆ (${editSaleMarketName.trim()})`) + withoutReceiptTag
+        });
       }
 
       setEditingSale(null);
@@ -1469,11 +1500,15 @@ export default function OrdersView({
     });
   };
 
-  const submitCashvanSale = async () => {
+  const submitCashvanSale = async (receiptMode: 'with_receipt' | 'without_receipt' = 'with_receipt') => {
+    if (isSubmittingVanSale) return;
     if (!vanMarketName || vanCart.length === 0) {
       alert('تکایە مارکێت و لانیکەم یەک کاڵا دیاری بکە');
       return;
     }
+
+    const isWithReceipt = receiptMode === 'with_receipt';
+    setIsSubmittingVanSale(true);
 
     try {
       if (vanMarketName && !markets.find(m => m.name === vanMarketName)) {
@@ -1494,7 +1529,7 @@ export default function OrdersView({
       }, 0);
       const totalProfit = totalAmount - totalCost;
       
-      const nextInvoiceNo = await getNextInvoiceNumber();
+      const nextInvoiceNo = isWithReceipt ? await getNextInvoiceNumber() : '';
 
       const saleItems: any[] = [];
       vanCart.forEach(c => {
@@ -1528,6 +1563,8 @@ export default function OrdersView({
       const saleData: Omit<CashvanSale, 'id'> = {
         invoiceNo: nextInvoiceNo,
         invoiceId: nextInvoiceNo,
+        withReceipt: isWithReceipt,
+        receiptMode,
         cashvanName: repName || 'کاشڤان',
         cashvanPhone,
         marketName: vanMarketName,
@@ -1556,18 +1593,21 @@ export default function OrdersView({
       }
 
       // Add transaction for debt or cash directly to accounts
+      const receiptSuffix = isWithReceipt ? '' : ' (بێ وەسڵ)';
       await addDoc(collection(db, 'transactions'), {
         type: vanPaymentType === 'cash' ? 'cash' : 'debt',
         invoiceNo: nextInvoiceNo,
         amount: totalAmount,
         date: Date.now(),
         description: vanPaymentType === 'cash' 
-          ? `فرۆشتنی نەقدی کاشڤان (${repName || 'کاشڤان'}) بۆ (${vanMarketName})` 
-          : `فرۆشتنی قەرزی کاشڤان (${repName || 'کاشڤان'}) بۆ (${vanMarketName})`,
+          ? `فرۆشتنی نەقدی کاشڤان (${repName || 'کاشڤان'}) بۆ (${vanMarketName})${receiptSuffix}` 
+          : `فرۆشتنی قەرزی کاشڤان (${repName || 'کاشڤان'}) بۆ (${vanMarketName})${receiptSuffix}`,
         relatedEntityId: vanMarketName,
         cashvanName: repName || 'کاشڤان',
         marketName: vanMarketName,
-        saleId: docRef.id
+        saleId: docRef.id,
+        withoutReceipt: !isWithReceipt,
+        receiptMode
       });
 
       // Update cashvan sales stats directly
@@ -1584,11 +1624,17 @@ export default function OrdersView({
       setIsVanGiftMode(false);
       setActiveFormMode('none');
       setCurrentView('main');
-      printCashvanReceipt({ ...saleData, id: docRef.id }, nextInvoiceNo);
-      alert('فرۆشتنی کاشڤان بە سەرکەوتوویی تۆمارکرا');
+      if (isWithReceipt) {
+        printCashvanReceipt({ ...saleData, id: docRef.id }, nextInvoiceNo);
+        alert('فرۆشتنی کاشڤان بە وەسڵ (بە فاتورە) بە سەرکەوتوویی تۆمارکرا');
+      } else {
+        alert('فرۆشتنی کاشڤان بێ وەسڵ (بێ فاتورە) بە سەرکەوتوویی تۆمارکرا');
+      }
     } catch (e: any) {
       console.error(e);
       alert('هەڵەیەک ڕوویدا: ' + e.message);
+    } finally {
+      setIsSubmittingVanSale(false);
     }
   };
 
@@ -1600,7 +1646,14 @@ export default function OrdersView({
 
     filteredActivities.forEach(act => {
       if (act.type === 'order' || act.type === 'cashvan_sale') {
-        const inv = act.rawOrder?.invoiceId || act.rawOrder?.invoiceNo || act.rawSale?.invoiceNo || act.id.slice(-6);
+        const isWithoutReceipt = act.type === 'cashvan_sale' && (
+          act.rawSale?.withReceipt === false ||
+          act.rawSale?.receiptMode === 'without_receipt' ||
+          (!act.rawSale?.invoiceNo && !act.rawSale?.invoiceId)
+        );
+        const inv = isWithoutReceipt
+          ? 'بێ وەسڵ'
+          : (act.rawOrder?.invoiceId || act.rawOrder?.invoiceNo || act.rawSale?.invoiceNo || act.rawSale?.invoiceId || act.id.slice(-6));
         formattedSales.push({
           id: act.id,
           marketName: act.marketName,
@@ -1648,7 +1701,15 @@ export default function OrdersView({
   };
 
   const printCashvanReceipt = async (sale: any, invoiceIdParam?: string) => {
-    const invoiceId = invoiceIdParam || sale.invoiceNo || sale.invoiceId || sale.id?.slice(-6) || '---';
+    const isWithoutReceipt =
+      invoiceIdParam === 'بێ وەسڵ' ||
+      sale.withReceipt === false ||
+      sale.receiptMode === 'without_receipt' ||
+      (!invoiceIdParam && !sale.invoiceNo && !sale.invoiceId);
+    const invoiceId = isWithoutReceipt
+      ? 'بێ وەسڵ'
+      : (invoiceIdParam || sale.invoiceNo || sale.invoiceId || sale.id?.slice(-6) || '---');
+    const invoiceLabel = isWithoutReceipt ? 'بێ وەسڵ (بێ فاتورە)' : `#${invoiceId}`;
 
     const repObj = reps.find(r => r.name === sale.cashvanName || r.name === repName);
     const cashvanPhone = sale.cashvanPhone || repObj?.phone || (getStoredSession() as any)?.phone || '0750 000 0000';
@@ -1724,7 +1785,7 @@ export default function OrdersView({
         <html dir="rtl" lang="ckb">
           <head>
             <meta charset="utf-8">
-            <title>فاتورەی فرۆشتن #${invoiceId}</title>
+            <title>فاتورەی فرۆشتن ${invoiceLabel}</title>
             <style>
               * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
               @page { size: A4 portrait; margin: 12mm; }
@@ -1757,7 +1818,7 @@ export default function OrdersView({
               isThermal: false
             })}
             <div class="info-grid">
-              <div class="info-row"><span class="label">ژمارەی وەسڵ:</span><span class="val" dir="ltr" style="font-family: monospace;">#${invoiceId}</span></div>
+              <div class="info-row"><span class="label">ژمارەی وەسڵ:</span><span class="val" dir="${isWithoutReceipt ? 'rtl' : 'ltr'}" style="font-family: monospace;">${invoiceLabel}</span></div>
               <div class="info-row"><span class="label">ناوی کڕیار / مارکێت:</span><span class="val">${sale.marketName}</span></div>
               <div class="info-row"><span class="label">کاشڤان:</span><span class="val">${sale.cashvanName}</span></div>
               <div class="info-row"><span class="label">شێوازی پارەدان:</span><span class="val" style="color: ${!isDebtSale ? '#14532d' : '#92400e'};">${!isDebtSale ? 'نەقد (کاش)' : 'قەرز'}</span></div>
@@ -1827,7 +1888,7 @@ export default function OrdersView({
       <html dir="rtl" lang="ckb">
         <head>
           <meta charset="utf-8">
-          <title>فاتورەی فرۆشتن #${invoiceId}</title>
+          <title>فاتورەی فرۆشتن ${invoiceLabel}</title>
           <style>
             * { box-sizing: border-box; margin: 0; padding: 0; color: #000 !important; }
             @page { size: auto; margin: 0; }
@@ -1883,7 +1944,7 @@ export default function OrdersView({
               <div class="info-grid">
                 <div class="info-row">
                   <span class="label">ژمارەی وەسڵ:</span>
-                  <span class="val" dir="ltr" style="font-family: monospace; color: #000;">#${invoiceId}</span>
+                  <span class="val" dir="${isWithoutReceipt ? 'rtl' : 'ltr'}" style="font-family: monospace; color: #000;">${invoiceLabel}</span>
                 </div>
                 <div class="info-row">
                   <span class="label">ناوی کڕیار / مارکێت:</span>
@@ -2400,7 +2461,13 @@ export default function OrdersView({
         const mMatch = act.marketName?.toLowerCase().includes(term);
         const rMatch = act.repName?.toLowerCase().includes(term);
         const invNo = act.rawOrder?.invoiceId || act.rawOrder?.invoiceNo || act.rawSale?.invoiceNo || act.rawTransaction?.invoiceNo || '';
-        const invMatch = invNo.toLowerCase().includes(term);
+        const isSaleWithoutReceipt = act.type === 'cashvan_sale' && (
+          act.rawSale?.withReceipt === false ||
+          act.rawSale?.receiptMode === 'without_receipt' ||
+          (!act.rawSale?.invoiceNo && !act.rawSale?.invoiceId)
+        );
+        const receiptText = isSaleWithoutReceipt ? 'بێ وەسڵ بێ فاتورە' : 'بە وەسڵ بە فاتورە';
+        const invMatch = invNo.toLowerCase().includes(term) || receiptText.toLowerCase().includes(term);
         if (!mMatch && !rMatch && !invMatch) return false;
       }
 
@@ -3441,7 +3508,7 @@ export default function OrdersView({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 w-full md:w-auto">
+            <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
               {/* Payment Mode Indicator */}
               <div className={`px-3 py-2 rounded-xl text-xs font-bold hidden sm:flex items-center gap-1.5 ${
                 vanPaymentType === 'cash' ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' : 'bg-amber-100 text-amber-800 border border-amber-200'
@@ -3453,18 +3520,27 @@ export default function OrdersView({
               <button
                 type="button"
                 onClick={() => setCurrentView(activeActionMarket ? 'market_actions' : 'main')}
-                className="flex-1 md:flex-none px-4 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition"
+                className="px-3.5 py-2.5 sm:py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition"
               >
                 پاشگەزبوونەوە
               </button>
               <button
                 type="button"
-                onClick={submitCashvanSale}
-                disabled={vanCart.length === 0}
-                className="flex-2 md:flex-none px-6 py-3 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-xs sm:text-sm font-bold shadow-sm flex items-center justify-center gap-2 transition active:scale-95"
+                onClick={() => submitCashvanSale('with_receipt')}
+                disabled={vanCart.length === 0 || isSubmittingVanSale}
+                className="flex-1 md:flex-none px-4 sm:px-5 py-2.5 sm:py-3 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-xs sm:text-sm font-bold shadow-sm flex items-center justify-center gap-1.5 transition active:scale-95"
               >
                 <Printer size={16} />
-                <span>تۆمارکردن و چاپکردنی وەسڵ</span>
+                <span>کاشکردن بە وەسڵ (بە فاتورە)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => submitCashvanSale('without_receipt')}
+                disabled={vanCart.length === 0 || isSubmittingVanSale}
+                className="flex-1 md:flex-none px-4 sm:px-5 py-2.5 sm:py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-xs sm:text-sm font-bold shadow-sm flex items-center justify-center gap-1.5 transition active:scale-95"
+              >
+                <CheckCircle2 size={16} />
+                <span>کاشکردن بێ وەسڵ (بێ فاتورە)</span>
               </button>
             </div>
           </div>
@@ -3732,11 +3808,17 @@ export default function OrdersView({
                     </div>
 
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-bold text-xs text-slate-900">{act.marketName}</span>
-                        <span className="font-mono font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-md text-xs" dir="ltr">
-                          #{act.rawOrder?.invoiceId || act.rawOrder?.invoiceNo || act.rawSale?.invoiceNo || act.rawTransaction?.invoiceNo || act.id.slice(-6)}
-                        </span>
+                        {isSale && (act.rawSale?.withReceipt === false || act.rawSale?.receiptMode === 'without_receipt' || (!act.rawSale?.invoiceNo && !act.rawSale?.invoiceId)) ? (
+                          <span className="font-bold text-slate-700 bg-slate-100 border border-slate-300 px-2 py-0.5 rounded-md text-[11px]">
+                            بێ وەسڵ (بێ فاتورە)
+                          </span>
+                        ) : (
+                          <span className="font-mono font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-md text-xs" dir="ltr">
+                            #{act.rawOrder?.invoiceId || act.rawOrder?.invoiceNo || act.rawSale?.invoiceNo || act.rawSale?.invoiceId || act.rawTransaction?.invoiceNo || act.id.slice(-6)}
+                          </span>
+                        )}
                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                           isOrder ? 'bg-indigo-50 text-indigo-700 border border-indigo-200' :
                           isSale ? 'bg-amber-50 text-amber-800 border border-amber-200' :
@@ -3826,7 +3908,10 @@ export default function OrdersView({
                         <>
                           <button
                             type="button"
-                            onClick={() => printCashvanReceipt(act.rawSale!, act.rawSale!.invoiceNo || act.rawSale!.id.slice(-6))}
+                            onClick={() => {
+                              const isWithout = act.rawSale!.withReceipt === false || act.rawSale!.receiptMode === 'without_receipt' || (!act.rawSale!.invoiceNo && !act.rawSale!.invoiceId);
+                              printCashvanReceipt(act.rawSale!, isWithout ? 'بێ وەسڵ' : (act.rawSale!.invoiceNo || act.rawSale!.invoiceId || act.rawSale!.id.slice(-6)));
+                            }}
                             className="p-1.5 bg-amber-50 text-amber-800 hover:bg-amber-100 rounded-lg transition"
                             title="چاپکردنی وەسڵ"
                           >
@@ -4252,7 +4337,7 @@ export default function OrdersView({
         title="سڕینەوەی فرۆشتنی کاشڤان"
         message="ئایا دڵنیایت لە سڕینەوەی ئەم فرۆشتنەی کاشڤان لە سیستەمدا؟"
         details={deletingSale ? [
-          { label: 'ژمارەی وەسڵ', value: deletingSale.invoiceNo || deletingSale.invoiceId || '-' },
+          { label: 'ژمارەی وەسڵ', value: (deletingSale.withReceipt === false || deletingSale.receiptMode === 'without_receipt' || (!deletingSale.invoiceNo && !deletingSale.invoiceId)) ? 'بێ وەسڵ (بێ فاتورە)' : (deletingSale.invoiceNo || deletingSale.invoiceId || '-') },
           { label: 'مارکێت', value: deletingSale.marketName || '-' },
           { label: 'کۆی گشتی', value: `${(deletingSale.totalAmount || 0).toLocaleString()} د.ع` },
           { label: 'شێوازی پارەدان', value: deletingSale.paymentType === 'cash' ? 'نەقد' : 'قەرز' }

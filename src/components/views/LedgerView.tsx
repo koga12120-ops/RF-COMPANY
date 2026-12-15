@@ -262,6 +262,7 @@ export default function LedgerView() {
   const deals = useMemo(() => {
     let list: any[] = [];
     const seenInvoices = new Set<string>();
+    const seenSaleIds = new Set<string>();
 
     // 1. Orders (Rep sales)
     fOrders.forEach(o => {
@@ -295,7 +296,9 @@ export default function LedgerView() {
       const invKey = inv ? String(inv).trim() : null;
       if (invKey && seenInvoices.has(invKey)) return;
       if (invKey) seenInvoices.add(invKey);
+      seenSaleIds.add(c.id);
 
+      const isWithoutReceipt = c.withReceipt === false || c.receiptMode === 'without_receipt' || (!c.invoiceNo && !c.invoiceId);
       const isDebt = c.paymentType === 'debt' || c.paymentStatus === 'debt' || c.paymentMethod === 'debt' || (c.type && String(c.type).includes('debt'));
       list.push({
         id: c.id,
@@ -309,7 +312,7 @@ export default function LedgerView() {
         personName: c.cashvanName || 'کاشڤان',
         amount: c.totalAmount || 0,
         date: c.date || c.timestamp,
-        invoiceNumber: inv ? `#${inv}` : ('CASH-' + c.id.slice(-4).toUpperCase()),
+        invoiceNumber: inv ? `#${inv}` : (isWithoutReceipt ? 'بێ وەسڵ (بێ فاتورە)' : ('CASH-' + c.id.slice(-4).toUpperCase())),
         invoiceNo: inv,
         isDeleted: c.status === 'deleted',
         deletedBy: c.deletedBy || ''
@@ -320,6 +323,11 @@ export default function LedgerView() {
     fTrans.forEach(t => {
       const inv = t.invoiceNo;
       const invKey = inv ? String(inv).trim() : null;
+      const linkedSaleId = (t as any).saleId;
+
+      if (linkedSaleId && seenSaleIds.has(linkedSaleId)) {
+        return; // Skip duplicate transaction for an already processed Cashvan sale (including without-receipt sales)
+      }
 
       // Only deduplicate market sales that were already added by orders or cashvan_sales
       const isMarketSaleTr = ['market_cash', 'market_debt', 'cash_sale', 'cash_in', 'debt', 'cash'].includes(t.type);
@@ -440,8 +448,11 @@ export default function LedgerView() {
       const rawInv = d.invoiceNo ? String(d.invoiceNo).trim() : '';
       const rawEntity = d.entityName ? String(d.entityName).trim() : '';
       
+      const isWithoutReceipt = d.rawItem?.withReceipt === false || d.rawItem?.receiptMode === 'without_receipt' || d.invoiceNumber?.startsWith('بێ وەسڵ');
       let key: string;
-      if (rawInv) {
+      if (isWithoutReceipt) {
+        key = `DEAL_${d.id}`;
+      } else if (rawInv) {
         key = `INV_${rawInv}__${rawEntity}`;
       } else if (d.invoiceNumber && !d.invoiceNumber.startsWith('TRN-') && !d.invoiceNumber.startsWith('EXP-')) {
         key = `INVNUM_${d.invoiceNumber}__${rawEntity}`;
@@ -575,16 +586,21 @@ export default function LedgerView() {
           invoiceId: editInvoiceNo,
           notes: editDescription
         });
+        const matchedTrIds = new Set<string>();
+        const qBySaleId = query(collection(db, 'transactions'), where('saleId', '==', id));
+        const snapBySaleId = await getDocs(qBySaleId);
+        snapBySaleId.forEach(d => matchedTrIds.add(d.id));
         if (invoiceNo) {
           const qTr = query(collection(db, 'transactions'), where('invoiceNo', '==', invoiceNo));
           const snapTr = await getDocs(qTr);
-          for (const d of snapTr.docs) {
-            await updateDoc(doc(db, 'transactions', d.id), {
-              amount: numAmount,
-              relatedEntityId: editEntityName,
-              invoiceNo: editInvoiceNo
-            });
-          }
+          snapTr.forEach(d => matchedTrIds.add(d.id));
+        }
+        for (const trId of matchedTrIds) {
+          await updateDoc(doc(db, 'transactions', trId), {
+            amount: numAmount,
+            relatedEntityId: editEntityName,
+            invoiceNo: editInvoiceNo
+          });
         }
       } else {
         await updateDoc(doc(db, 'transactions', id), {

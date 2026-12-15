@@ -477,9 +477,10 @@ export default function DebtsView({ type = 'debt', targetName = 'مارکێت' }
     const map = new Map<string, InvoiceDebtGroup>();
 
     filteredDebts.forEach((debt) => {
-      const invNo = debt.invoiceNo && debt.invoiceNo.trim() ? debt.invoiceNo.trim() : 'بێ وەسڵ';
+      const hasInv = Boolean(debt.invoiceNo && debt.invoiceNo.trim());
+      const invNo = hasInv ? debt.invoiceNo!.trim() : 'بێ وەسڵ';
       const entity = debt.relatedEntityId && debt.relatedEntityId.trim() ? debt.relatedEntityId.trim() : 'نەزانراو';
-      const key = `${invNo}___${entity}`;
+      const key = hasInv ? `${invNo}___${entity}` : `NO_INV_${debt.id}`;
 
       if (!map.has(key)) {
         map.set(key, {

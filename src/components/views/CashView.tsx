@@ -203,9 +203,10 @@ export default function CashView({ type = 'cash', targetName = 'مارکێت' }:
     const map = new Map<string, InvoiceCashGroup>();
 
     filteredSales.forEach((sale) => {
-      const invNo = sale.invoiceNo && sale.invoiceNo.trim() ? sale.invoiceNo.trim() : 'بێ وەسڵ';
+      const hasInv = Boolean(sale.invoiceNo && sale.invoiceNo.trim());
+      const invNo = hasInv ? sale.invoiceNo!.trim() : 'بێ وەسڵ';
       const entity = sale.relatedEntityId && sale.relatedEntityId.trim() ? sale.relatedEntityId.trim() : 'نەزانراو';
-      const key = `${invNo}___${entity}`;
+      const key = hasInv ? `${invNo}___${entity}` : `NO_INV_${sale.id}`;
 
       if (!map.has(key)) {
         map.set(key, {

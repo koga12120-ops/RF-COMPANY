@@ -86,6 +86,10 @@ export interface Transaction {
   cashvanName?: string;
   receivedBy?: string;
   itemId?: string;
+  saleId?: string;
+  orderId?: string;
+  withoutReceipt?: boolean;
+  receiptMode?: 'with_receipt' | 'without_receipt';
 }
 
 export interface SalesRep {
@@ -209,6 +213,8 @@ export interface CashvanSale {
   id: string;
   invoiceNo?: string; // ژمارەی ڕیزبەندی وەسڵ (00001, 00002...)
   invoiceId?: string;
+  withReceipt?: boolean;
+  receiptMode?: 'with_receipt' | 'without_receipt';
   paymentType?: 'cash' | 'debt';
   cashvanName: string;
   cashvanId?: string;

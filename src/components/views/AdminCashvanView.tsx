@@ -955,14 +955,30 @@ export default function AdminCashvanView() {
       });
 
       const inv = editingSale.invoiceNo || editingSale.invoiceId;
+      const seenTxIds = new Set<string>();
+      const txIds: string[] = [];
       if (inv) {
         const qTr = query(collection(db, 'transactions'), where('invoiceNo', '==', inv));
         const snapTr = await getDocs(qTr);
-        for (const d of snapTr.docs) {
-          await updateDoc(doc(db, 'transactions', d.id), {
-            amount: finalAmount
-          });
+        snapTr.docs.forEach(d => {
+          if (!seenTxIds.has(d.id)) {
+            seenTxIds.add(d.id);
+            txIds.push(d.id);
+          }
+        });
+      }
+      const qBySale = query(collection(db, 'transactions'), where('saleId', '==', editingSale.id));
+      const snapBySale = await getDocs(qBySale);
+      snapBySale.docs.forEach(d => {
+        if (!seenTxIds.has(d.id)) {
+          seenTxIds.add(d.id);
+          txIds.push(d.id);
         }
+      });
+      for (const txId of txIds) {
+        await updateDoc(doc(db, 'transactions', txId), {
+          amount: finalAmount
+        });
       }
 
       setEditingSale(null);
@@ -1448,8 +1464,10 @@ export default function AdminCashvanView() {
   const printCashvanSale = async (sale: CashvanSale) => {
     let oldDebt = 0;
     const cleanMarket = (sale.marketName || '').trim();
-    const invoiceNum = sale.invoiceNo || sale.invoiceId || (sale.id || '0').slice(-6);
-    const excludeKeys = new Set([invoiceNum, sale.invoiceNo, sale.invoiceId, sale.id].filter(Boolean));
+    const isWithoutReceipt = sale.withReceipt === false || sale.receiptMode === 'without_receipt' || (!sale.invoiceNo && !sale.invoiceId);
+    const invoiceNum = isWithoutReceipt ? 'بێ وەسڵ' : (sale.invoiceNo || sale.invoiceId || (sale.id || '0').slice(-6));
+    const invoiceDisplay = isWithoutReceipt ? 'بێ وەسڵ (بێ فاتورە)' : `#${invoiceNum}`;
+    const excludeKeys = new Set([sale.invoiceNo, sale.invoiceId, sale.id].filter(Boolean));
     try {
       const seenIds = new Set<string>();
       const q = query(
@@ -1554,7 +1572,7 @@ export default function AdminCashvanView() {
           })}
 
           <div class="info-grid">
-            <div class="info-row"><span class="label">ژمارەی وەسڵ:</span><span class="val" dir="ltr" style="font-family: monospace;">#${invoiceNum}</span></div>
+            <div class="info-row"><span class="label">ژمارەی وەسڵ:</span><span class="val" dir="${isWithoutReceipt ? 'rtl' : 'ltr'}" style="font-family: monospace;">${invoiceDisplay}</span></div>
             <div class="info-row"><span class="label">ناوی کڕیار / مارکێت:</span><span class="val">${sale.marketName} ${marketPhone !== '-' ? `(${marketPhone})` : ''}</span></div>
             <div class="info-row"><span class="label">کاشڤان:</span><span class="val">${sale.cashvanName} (${cashvanPhone})</span></div>
             <div class="info-row"><span class="label">شێوازی پارەدان:</span><span class="val" style="color: ${!isDebtSale ? '#14532d' : '#92400e'};">${!isDebtSale ? 'نەقد (کاش)' : 'قەرز'}</span></div>
@@ -1767,7 +1785,7 @@ export default function AdminCashvanView() {
       ...daySales.map(s => ({
         id: s.id,
         marketName: s.marketName,
-        invoiceNo: s.invoiceNo,
+        invoiceNo: (s.withReceipt === false || s.receiptMode === 'without_receipt' || (!s.invoiceNo && !s.invoiceId)) ? 'بێ وەسڵ' : (s.invoiceNo || s.invoiceId),
         amount: s.totalAmount || 0,
         paymentType: s.paymentType === 'debt' ? 'قەرز' : 'نەقد'
       })),
@@ -3322,13 +3340,20 @@ export default function AdminCashvanView() {
                 <tbody className="divide-y divide-slate-100 text-sm">
                   {filteredSales.map(sale => {
                     const isAccounted = sale.status === 'accounted';
-                    const invNo = sale.invoiceNo || sale.invoiceId || sale.id.slice(-6);
+                    const isWithoutReceipt = sale.withReceipt === false || sale.receiptMode === 'without_receipt' || (!sale.invoiceNo && !sale.invoiceId);
+                    const invNo = isWithoutReceipt ? 'بێ وەسڵ (بێ فاتورە)' : (sale.invoiceNo || sale.invoiceId || sale.id.slice(-6));
                     const giftCount = getGiftTotalCount(sale.items);
 
                     return (
                       <tr key={sale.id} className="hover:bg-slate-50/70 transition">
-                        <td className="p-4 font-mono font-bold text-slate-700 text-xs" dir="ltr">
-                          #{invNo}
+                        <td className="p-4 font-mono font-bold text-slate-700 text-xs" dir={isWithoutReceipt ? 'rtl' : 'ltr'}>
+                          {isWithoutReceipt ? (
+                            <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-300 text-slate-700 font-sans text-[11px]">
+                              {invNo}
+                            </span>
+                          ) : (
+                            `#${invNo}`
+                          )}
                         </td>
                         <td className="p-4 font-bold text-slate-900">
                           <div className="flex items-center gap-1.5">
@@ -5202,7 +5227,11 @@ export default function AdminCashvanView() {
                     <tbody className="divide-y divide-slate-100 font-bold">
                       {(inspectingPerson.invoices || []).map((inv: any, i: number) => (
                         <tr key={i} className="hover:bg-slate-50/70">
-                          <td className="p-3 text-slate-600 font-mono">#{inv.invoiceNumber || inv.invoiceNo || inv.id?.slice(-6)}</td>
+                          <td className="p-3 text-slate-600 font-mono">
+                            {(inv.withReceipt === false || inv.receiptMode === 'without_receipt' || (!inv.invoiceNumber && !inv.invoiceNo && !inv.invoiceId))
+                              ? 'بێ وەسڵ (بێ فاتورە)'
+                              : `#${inv.invoiceNumber || inv.invoiceNo || inv.id?.slice(-6)}`}
+                          </td>
                           <td className="p-3 text-slate-900">{inv.marketName}</td>
                           <td className="p-3 text-slate-500 font-mono" dir="ltr">
                             {inv.date ? format(inv.date, 'yyyy/MM/dd HH:mm') : '-'}
