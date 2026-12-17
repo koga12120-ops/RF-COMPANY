@@ -6,7 +6,12 @@ import { Item, CashvanTransfer, CashvanRequisition } from '../../types';
 import { Plus, Search, Check, Send, Printer, Truck, ClipboardList, CheckCircle2, Clock, Eye, X, Package, Edit2, Trash2, AlertTriangle } from 'lucide-react';
 import { format } from 'date-fns';
 import { renderReceiptHeaderHtml, printHtml, mergeReceiptItemsWithGifts } from '../../lib/statementPrinter';
-import { deductWarehouseStock, restoreWarehouseStock } from '../../lib/invoiceSync';
+import {
+  deductWarehouseStock,
+  restoreWarehouseStock,
+  mergeCashvanInventoryItems,
+  upsertCashvanInventoryEntry
+} from '../../lib/invoiceSync';
 
 export default function WarehouseCashvanView() {
   const [items, setItems] = useState<Item[]>([]);
@@ -139,11 +144,14 @@ export default function WarehouseCashvanView() {
         const cleanTarget = selectedCashvan.trim().toLowerCase();
         snap.forEach(d => {
           const data = d.data();
-          if ((data.cashvanName || '').trim().toLowerCase() === cleanTarget && (data.quantity > 0 || data.cartonQuantity > 0 || data.packetQuantity > 0)) {
+          if ((data.cashvanName || '').trim().toLowerCase() === cleanTarget) {
             vanItems.push({ id: d.id, ...data });
           }
         });
-        setSelectedVanInventory(vanItems);
+        const merged = mergeCashvanInventoryItems(vanItems).sort(
+          (a, b) => (Number(b.quantity || 0) > 0 ? 1 : 0) - (Number(a.quantity || 0) > 0 ? 1 : 0)
+        );
+        setSelectedVanInventory(merged);
       },
       (error) => {
         handleFirestoreError(error, OperationType.GET, 'cashvan_inventory');
@@ -360,40 +368,15 @@ export default function WarehouseCashvanView() {
           await updateDoc(itemRef, updatePayload);
         }
 
-        // 2. Add to isolated cashvan inventory
-        const cInvRef = doc(db, 'cashvan_inventory', `${selectedCashvan}_${cartItem.item.id}`);
-        const cInvSnap = await getDoc(cInvRef);
-        if (cInvSnap.exists()) {
-          const curInv = cInvSnap.data();
-          const curQty = curInv.quantity || 0;
-          await updateDoc(cInvRef, {
-            quantity: curQty + cartItem.quantity,
-            unit: cartItem.unit,
-            costPrice: cartItem.unit === 'packet' ? (cartItem.item.packetCostPrice || cartItem.item.costPrice) : (cartItem.item.cartonCostPrice || cartItem.item.costPrice),
-            sellingPrice: cartItem.unit === 'packet' ? (cartItem.item.packetSellingPrice || cartItem.item.sellingPrice) : (cartItem.item.cartonSellingPrice || cartItem.item.sellingPrice),
-            wholesalePrice: cartItem.unit === 'packet' ? (cartItem.item.packetWholesalePrice || cartItem.item.wholesalePrice) : (cartItem.item.cartonWholesalePrice || cartItem.item.wholesalePrice),
-            lastUpdated: Date.now()
-          });
-        } else {
-          await setDoc(cInvRef, {
-            cashvanName: selectedCashvan,
-            itemId: cartItem.item.id,
-            name: cartItem.item.name,
-            quantity: cartItem.quantity,
-            unit: cartItem.unit,
-            barcode: cartItem.item.barcode || '',
-            costPrice: cartItem.unit === 'packet' ? (cartItem.item.packetCostPrice || cartItem.item.costPrice || 0) : (cartItem.item.cartonCostPrice || cartItem.item.costPrice || 0),
-            sellingPrice: cartItem.unit === 'packet' ? (cartItem.item.packetSellingPrice || cartItem.item.sellingPrice || 0) : (cartItem.item.cartonSellingPrice || cartItem.item.sellingPrice || 0),
-            wholesalePrice: cartItem.unit === 'packet' ? (cartItem.item.packetWholesalePrice || cartItem.item.wholesalePrice || 0) : (cartItem.item.cartonWholesalePrice || cartItem.item.wholesalePrice || 0),
-            cartonCostPrice: cartItem.item.cartonCostPrice || 0,
-            cartonSellingPrice: cartItem.item.cartonSellingPrice || 0,
-            cartonWholesalePrice: cartItem.item.cartonWholesalePrice || 0,
-            packetCostPrice: cartItem.item.packetCostPrice || 0,
-            packetSellingPrice: cartItem.item.packetSellingPrice || 0,
-            packetWholesalePrice: cartItem.item.packetWholesalePrice || 0,
-            createdAt: Date.now()
-          });
-        }
+        // 2. Add to isolated cashvan inventory (merges by normalized name + unit)
+        await upsertCashvanInventoryEntry({
+          cashvanName: selectedCashvan,
+          itemId: cartItem.item.id,
+          name: cartItem.item.name,
+          quantityDelta: cartItem.quantity,
+          unit: cartItem.unit,
+          itemObj: cartItem.item
+        });
       }
 
       const createdTransfer: CashvanTransfer = {
@@ -455,29 +438,14 @@ export default function WarehouseCashvanView() {
 
       for (const rItem of req.items) {
         const itemObj = items.find(i => i.id === rItem.itemId || i.name === rItem.name);
-
-        const cInvRef = doc(db, 'cashvan_inventory', `${req.cashvanName}_${rItem.itemId}`);
-        const cInvSnap = await getDoc(cInvRef);
-        if (cInvSnap.exists()) {
-          const curQty = cInvSnap.data().quantity || 0;
-          await updateDoc(cInvRef, {
-            quantity: curQty + rItem.quantity,
-            lastUpdated: Date.now()
-          });
-        } else {
-          await setDoc(cInvRef, {
-            cashvanName: req.cashvanName,
-            itemId: rItem.itemId,
-            name: rItem.name,
-            quantity: rItem.quantity,
-            unit: rItem.unit,
-            barcode: itemObj?.barcode || '',
-            costPrice: rItem.unit === 'packet' ? (itemObj?.packetCostPrice || itemObj?.costPrice || 0) : (itemObj?.cartonCostPrice || itemObj?.costPrice || 0),
-            sellingPrice: rItem.unit === 'packet' ? (itemObj?.packetSellingPrice || itemObj?.sellingPrice || 0) : (itemObj?.cartonSellingPrice || itemObj?.sellingPrice || 0),
-            wholesalePrice: rItem.unit === 'packet' ? (itemObj?.packetWholesalePrice || itemObj?.wholesalePrice || 0) : (itemObj?.cartonWholesalePrice || itemObj?.wholesalePrice || 0),
-            createdAt: Date.now()
-          });
-        }
+        await upsertCashvanInventoryEntry({
+          cashvanName: req.cashvanName,
+          itemId: rItem.itemId,
+          name: rItem.name,
+          quantityDelta: rItem.quantity,
+          unit: rItem.unit === 'packet' ? 'packet' : 'carton',
+          itemObj
+        });
       }
 
       // 3. Mark requisition completed
@@ -584,17 +552,13 @@ export default function WarehouseCashvanView() {
         }
 
         // Deduct from old cashvan inventory
-        const cInvRef = doc(db, 'cashvan_inventory', `${editingTransfer.cashvanName}_${oldItem.itemId}`);
-        const cInvSnap = await getDoc(cInvRef);
-        if (cInvSnap.exists()) {
-          const curInv = cInvSnap.data();
-          const curQty = curInv.quantity || 0;
-          const newQty = Math.max(0, curQty - oldItem.quantity);
-          await updateDoc(cInvRef, {
-            quantity: newQty,
-            lastUpdated: Date.now()
-          });
-        }
+        await upsertCashvanInventoryEntry({
+          cashvanName: editingTransfer.cashvanName,
+          itemId: oldItem.itemId,
+          name: oldItem.name,
+          quantityDelta: -oldItem.quantity,
+          unit: oldItem.unit === 'packet' ? 'packet' : 'carton'
+        });
       }
 
       // 2. Apply new edited items to warehouse & cashvan
@@ -625,30 +589,14 @@ export default function WarehouseCashvanView() {
         }
 
         // Add to cashvan inventory
-        const cInvRef = doc(db, 'cashvan_inventory', `${targetCashvan}_${newItem.itemId}`);
-        const cInvSnap = await getDoc(cInvRef);
-        if (cInvSnap.exists()) {
-          const curInv = cInvSnap.data();
-          const curQty = curInv.quantity || 0;
-          await updateDoc(cInvRef, {
-            quantity: curQty + newItem.quantity,
-            unit: newItem.unit,
-            lastUpdated: Date.now()
-          });
-        } else {
-          await setDoc(cInvRef, {
-            cashvanName: targetCashvan,
-            itemId: newItem.itemId,
-            name: newItem.name,
-            quantity: newItem.quantity,
-            unit: newItem.unit,
-            barcode: newItem.barcode || itemObj?.barcode || '',
-            costPrice: newItem.unit === 'packet' ? (itemObj?.packetCostPrice || itemObj?.costPrice || 0) : (itemObj?.cartonCostPrice || itemObj?.costPrice || 0),
-            sellingPrice: price,
-            wholesalePrice: newItem.unit === 'packet' ? (itemObj?.packetWholesalePrice || itemObj?.wholesalePrice || 0) : (itemObj?.cartonWholesalePrice || itemObj?.wholesalePrice || 0),
-            createdAt: Date.now()
-          });
-        }
+        await upsertCashvanInventoryEntry({
+          cashvanName: targetCashvan,
+          itemId: newItem.itemId,
+          name: newItem.name,
+          quantityDelta: newItem.quantity,
+          unit: newItem.unit === 'packet' ? 'packet' : 'carton',
+          itemObj: itemObj || { sellingPrice: price, barcode: newItem.barcode }
+        });
       }
 
       // 3. Update the transfer document
@@ -700,18 +648,14 @@ export default function WarehouseCashvanView() {
           await updateDoc(itemRef, updatePayload);
         }
 
-        // Deduct from cashvan inventory
-        const cInvRef = doc(db, 'cashvan_inventory', `${deletingTransfer.cashvanName}_${tItem.itemId}`);
-        const cInvSnap = await getDoc(cInvRef);
-        if (cInvSnap.exists()) {
-          const curInv = cInvSnap.data();
-          const curQty = curInv.quantity || 0;
-          const newQty = Math.max(0, curQty - tItem.quantity);
-          await updateDoc(cInvRef, {
-            quantity: newQty,
-            lastUpdated: Date.now()
-          });
-        }
+        // Deduct from cashvan inventory (keeps 0 instead of deleting)
+        await upsertCashvanInventoryEntry({
+          cashvanName: deletingTransfer.cashvanName,
+          itemId: tItem.itemId,
+          name: tItem.name,
+          quantityDelta: -tItem.quantity,
+          unit: tItem.unit === 'packet' ? 'packet' : 'carton'
+        });
       }
 
       // 2. Delete the transfer record
@@ -938,25 +882,36 @@ export default function WarehouseCashvanView() {
     if (!deletingVanItem) return;
     setIsProcessing(true);
     try {
+      const docsToClear: Array<{ id: string; itemId?: string; quantity: number }> =
+        deletingVanItem.mergedDocs && deletingVanItem.mergedDocs.length > 0
+          ? deletingVanItem.mergedDocs
+          : [{ id: deletingVanItem.id, itemId: deletingVanItem.itemId, quantity: deletingVanItem.quantity || 0 }];
+
       if (returnToWarehouseOnDelete) {
-        // Return quantity back to warehouse items collection
-        const itemRef = doc(db, 'items', deletingVanItem.itemId);
-        const itemSnap = await getDoc(itemRef);
-        if (itemSnap.exists()) {
-          const curData = itemSnap.data();
-          const curQty = curData.quantity || 0;
-          const updatePayload: any = { quantity: curQty + (deletingVanItem.quantity || 0) };
-          if (deletingVanItem.unit === 'carton' && curData.cartonQuantity !== undefined) {
-            updatePayload.cartonQuantity = (curData.cartonQuantity || 0) + (deletingVanItem.quantity || 0);
-          } else if (deletingVanItem.unit === 'packet' && curData.packetQuantity !== undefined) {
-            updatePayload.packetQuantity = (curData.packetQuantity || 0) + (deletingVanItem.quantity || 0);
+        for (const subDoc of docsToClear) {
+          const targetItemId = subDoc.itemId || deletingVanItem.itemId;
+          const subQty = Number(subDoc.quantity || 0);
+          if (!targetItemId || subQty <= 0) continue;
+          const itemRef = doc(db, 'items', targetItemId);
+          const itemSnap = await getDoc(itemRef);
+          if (itemSnap.exists()) {
+            const curData = itemSnap.data();
+            const curQty = curData.quantity || 0;
+            const updatePayload: any = { quantity: curQty + subQty };
+            if (deletingVanItem.unit === 'carton' && curData.cartonQuantity !== undefined) {
+              updatePayload.cartonQuantity = (curData.cartonQuantity || 0) + subQty;
+            } else if (deletingVanItem.unit === 'packet' && curData.packetQuantity !== undefined) {
+              updatePayload.packetQuantity = (curData.packetQuantity || 0) + subQty;
+            }
+            await updateDoc(itemRef, updatePayload);
           }
-          await updateDoc(itemRef, updatePayload);
         }
       }
 
-      // Delete from cashvan_inventory
-      await deleteDoc(doc(db, 'cashvan_inventory', deletingVanItem.id));
+      // Delete merged cashvan_inventory docs
+      for (const subDoc of docsToClear) {
+        await deleteDoc(doc(db, 'cashvan_inventory', subDoc.id));
+      }
       setDeletingVanItem(null);
       alert(returnToWarehouseOnDelete
         ? 'کاڵاکە لەناو ڤان سڕایەوە و سەرجەم بڕەکەی گەڕێندرایەوە بۆ کۆگای سەرەکی'

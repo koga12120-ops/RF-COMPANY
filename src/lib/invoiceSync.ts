@@ -859,3 +859,212 @@ export async function deleteCashvanSaleTransactions(saleId: string, invoiceNo?: 
   }
 }
 
+/**
+ * Merges `cashvan_inventory` documents belonging to the same Cashvan that share the same
+ * normalized item name and unit (e.g. 12 + 13 = 25), keeping underlying doc IDs for deduction.
+ */
+export function mergeCashvanInventoryItems<T extends Record<string, any>>(docsList: T[]): Array<
+  T & {
+    mergedIds: string[];
+    mergedDocs: Array<{ id: string; itemId?: string; quantity: number }>;
+  }
+> {
+  const map = new Map<string, Record<string, any>>();
+
+  for (const docItem of docsList) {
+    const cleanName = stripGiftSuffix(docItem.name || '');
+    const normName = normalizeKurdishArabicText(cleanName).toLowerCase();
+    const unit = docItem.unit === 'packet' ? 'packet' : 'carton';
+    const vanKey = (docItem.cashvanName || '').trim().toLowerCase();
+    const key = normName
+      ? `${vanKey}__${normName}__${unit}`
+      : `${vanKey}__id:${docItem.itemId || docItem.id}`;
+
+    const qty = Number(docItem.quantity || 0);
+    const existing = map.get(key);
+
+    if (!existing) {
+      map.set(key, {
+        ...docItem,
+        quantity: Math.round(qty * 1000) / 1000,
+        unit,
+        mergedIds: [docItem.id],
+        mergedDocs: [{ id: docItem.id, itemId: docItem.itemId, quantity: qty }],
+      });
+    } else {
+      existing.quantity = Math.round(((Number(existing.quantity) || 0) + qty) * 1000) / 1000;
+      existing.mergedIds.push(docItem.id);
+      existing.mergedDocs.push({ id: docItem.id, itemId: docItem.itemId, quantity: qty });
+
+      // Prefer non-zero / newer prices if available
+      if ((docItem.lastUpdated || docItem.createdAt || 0) >= (existing.lastUpdated || existing.createdAt || 0)) {
+        if (docItem.sellingPrice) existing.sellingPrice = docItem.sellingPrice;
+        if (docItem.costPrice) existing.costPrice = docItem.costPrice;
+        if (docItem.wholesalePrice) existing.wholesalePrice = docItem.wholesalePrice;
+        if (docItem.cartonSellingPrice) existing.cartonSellingPrice = docItem.cartonSellingPrice;
+        if (docItem.cartonCostPrice) existing.cartonCostPrice = docItem.cartonCostPrice;
+        if (docItem.cartonWholesalePrice) existing.cartonWholesalePrice = docItem.cartonWholesalePrice;
+        if (docItem.packetSellingPrice) existing.packetSellingPrice = docItem.packetSellingPrice;
+        if (docItem.packetCostPrice) existing.packetCostPrice = docItem.packetCostPrice;
+        if (docItem.packetWholesalePrice) existing.packetWholesalePrice = docItem.packetWholesalePrice;
+      } else {
+        if (!existing.sellingPrice && docItem.sellingPrice) existing.sellingPrice = docItem.sellingPrice;
+        if (!existing.costPrice && docItem.costPrice) existing.costPrice = docItem.costPrice;
+        if (!existing.wholesalePrice && docItem.wholesalePrice) existing.wholesalePrice = docItem.wholesalePrice;
+        if (!existing.cartonSellingPrice && docItem.cartonSellingPrice) existing.cartonSellingPrice = docItem.cartonSellingPrice;
+        if (!existing.packetSellingPrice && docItem.packetSellingPrice) existing.packetSellingPrice = docItem.packetSellingPrice;
+      }
+    }
+  }
+
+  return Array.from(map.values()) as Array<
+    T & {
+      mergedIds: string[];
+      mergedDocs: Array<{ id: string; itemId?: string; quantity: number }>;
+    }
+  >;
+}
+
+/**
+ * Adds or updates a Cashvan inventory item by matching either `${cashvanName}_${itemId}`
+ * OR an existing doc in `cashvan_inventory` with the same Cashvan + normalized name + unit.
+ * Prevents duplicate cards (e.g. 12 and 13 separately instead of 25) when loaded from different warehouse batches.
+ */
+export async function upsertCashvanInventoryEntry({
+  cashvanName,
+  itemId,
+  name,
+  quantityDelta,
+  unit = 'carton',
+  itemObj,
+}: {
+  cashvanName: string;
+  itemId: string;
+  name: string;
+  quantityDelta: number;
+  unit?: 'carton' | 'packet';
+  itemObj?: Partial<Item> & Record<string, any>;
+}) {
+  const cleanVan = (cashvanName || '').trim();
+  if (!cleanVan || !quantityDelta) return;
+
+  const cleanVanLower = cleanVan.toLowerCase();
+  const cleanName = stripGiftSuffix(name);
+  const normName = normalizeKurdishArabicText(cleanName).toLowerCase();
+  const targetUnit: 'carton' | 'packet' = unit === 'packet' ? 'packet' : 'carton';
+
+  const invSnap = await getDocs(collection(db, 'cashvan_inventory'));
+  const vanDocs: Array<{ id: string; data: any; ref: any }> = [];
+  invSnap.forEach((d) => {
+    const data = d.data();
+    const docVan = (data.cashvanName || '').trim().toLowerCase();
+    if (docVan === cleanVanLower || d.id.toLowerCase().startsWith(`${cleanVanLower}_`)) {
+      vanDocs.push({ id: d.id, data, ref: d.ref });
+    }
+  });
+
+  // Match by exact itemId/docId first, then by normalized name + unit
+  let matched = vanDocs.find((d) => {
+    const dUnit = d.data.unit === 'packet' ? 'packet' : 'carton';
+    if (dUnit !== targetUnit) return false;
+    const dItemId = (d.data.itemId || '').trim();
+    return (
+      d.id === `${cleanVan}_${itemId}` ||
+      d.id.toLowerCase() === `${cleanVanLower}_${itemId.toLowerCase()}` ||
+      (itemId && dItemId === itemId)
+    );
+  });
+
+  if (!matched && normName) {
+    matched = vanDocs.find((d) => {
+      const dUnit = d.data.unit === 'packet' ? 'packet' : 'carton';
+      if (dUnit !== targetUnit) return false;
+      const dNormName = normalizeKurdishArabicText(stripGiftSuffix(d.data.name || '')).toLowerCase();
+      return dNormName === normName;
+    });
+  }
+
+  const priceUpdates: Record<string, any> = {};
+  if (itemObj) {
+    const cCost = itemObj.cartonCostPrice || itemObj.costPrice || 0;
+    const cSell = itemObj.cartonSellingPrice || itemObj.sellingPrice || 0;
+    const cWh = itemObj.cartonWholesalePrice || itemObj.wholesalePrice || 0;
+    const pCost = itemObj.packetCostPrice || itemObj.costPrice || 0;
+    const pSell = itemObj.packetSellingPrice || itemObj.sellingPrice || 0;
+    const pWh = itemObj.packetWholesalePrice || itemObj.wholesalePrice || 0;
+
+    priceUpdates.costPrice = targetUnit === 'packet' ? pCost : cCost;
+    priceUpdates.sellingPrice = targetUnit === 'packet' ? pSell : cSell;
+    priceUpdates.wholesalePrice = targetUnit === 'packet' ? pWh : cWh;
+    if (itemObj.cartonCostPrice !== undefined) priceUpdates.cartonCostPrice = itemObj.cartonCostPrice || 0;
+    if (itemObj.cartonSellingPrice !== undefined) priceUpdates.cartonSellingPrice = itemObj.cartonSellingPrice || 0;
+    if (itemObj.cartonWholesalePrice !== undefined) priceUpdates.cartonWholesalePrice = itemObj.cartonWholesalePrice || 0;
+    if (itemObj.packetCostPrice !== undefined) priceUpdates.packetCostPrice = itemObj.packetCostPrice || 0;
+    if (itemObj.packetSellingPrice !== undefined) priceUpdates.packetSellingPrice = itemObj.packetSellingPrice || 0;
+    if (itemObj.packetWholesalePrice !== undefined) priceUpdates.packetWholesalePrice = itemObj.packetWholesalePrice || 0;
+  }
+
+  if (matched) {
+    const curQty = Number(matched.data.quantity || 0);
+    const newQty = Math.max(0, Math.round((curQty + quantityDelta) * 1000) / 1000);
+    await updateDoc(matched.ref, {
+      quantity: newQty,
+      unit: targetUnit,
+      cashvanName: matched.data.cashvanName || cleanVan,
+      ...(quantityDelta > 0 ? priceUpdates : {}),
+      lastUpdated: Date.now(),
+    });
+  } else if (quantityDelta > 0) {
+    const newDocRef = doc(db, 'cashvan_inventory', `${cleanVan}_${itemId}`);
+    await setDoc(newDocRef, {
+      cashvanName: cleanVan,
+      itemId,
+      name: cleanName || itemObj?.name || 'کاڵا',
+      quantity: Math.round(quantityDelta * 1000) / 1000,
+      unit: targetUnit,
+      barcode: itemObj?.barcode || '',
+      costPrice: priceUpdates.costPrice || 0,
+      sellingPrice: priceUpdates.sellingPrice || 0,
+      wholesalePrice: priceUpdates.wholesalePrice || 0,
+      cartonCostPrice: itemObj?.cartonCostPrice || 0,
+      cartonSellingPrice: itemObj?.cartonSellingPrice || 0,
+      cartonWholesalePrice: itemObj?.cartonWholesalePrice || 0,
+      packetCostPrice: itemObj?.packetCostPrice || 0,
+      packetSellingPrice: itemObj?.packetSellingPrice || 0,
+      packetWholesalePrice: itemObj?.packetWholesalePrice || 0,
+      createdAt: Date.now(),
+      lastUpdated: Date.now(),
+    });
+  }
+}
+
+/**
+ * Deducts sold/returned quantity across merged `cashvan_inventory` documents (never deletes when 0).
+ */
+export async function deductFromMergedCashvanInventory(
+  vanItem: { id: string; mergedDocs?: Array<{ id: string; quantity: number }> },
+  deductQty: number
+) {
+  let remaining = Math.round((Number(deductQty) || 0) * 1000) / 1000;
+  if (remaining <= 0) return;
+
+  const candidateIds =
+    vanItem.mergedDocs && vanItem.mergedDocs.length > 0
+      ? vanItem.mergedDocs.map((d) => d.id)
+      : [vanItem.id];
+
+  for (const docId of candidateIds) {
+    if (remaining <= 0) break;
+    const itemRef = doc(db, 'cashvan_inventory', docId);
+    const snap = await getDoc(itemRef);
+    if (!snap.exists()) continue;
+    const curQty = Number(snap.data().quantity || 0);
+    if (curQty <= 0) continue;
+    const take = Math.min(curQty, remaining);
+    const newQty = Math.max(0, Math.round((curQty - take) * 1000) / 1000);
+    await updateDoc(itemRef, { quantity: newQty, lastUpdated: Date.now() });
+    remaining = Math.round((remaining - take) * 1000) / 1000;
+  }
+}
+
+

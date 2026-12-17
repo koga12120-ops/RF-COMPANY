@@ -33,7 +33,12 @@ import {
 } from 'lucide-react';
 import { format, isSameDay } from 'date-fns';
 import ConfirmModal from '../common/ConfirmModal';
-import { deductWarehouseStock, restoreWarehouseStock } from '../../lib/invoiceSync';
+import {
+  deductWarehouseStock,
+  restoreWarehouseStock,
+  mergeCashvanInventoryItems,
+  upsertCashvanInventoryEntry
+} from '../../lib/invoiceSync';
 import { renderReceiptHeaderHtml, printHtml, mergeReceiptItemsWithGifts } from '../../lib/statementPrinter';
 
 export default function WarehouseOrdersView() {
@@ -212,11 +217,14 @@ export default function WarehouseOrdersView() {
         const cleanTarget = selectedCashvan.trim().toLowerCase();
         snap.forEach(d => {
           const data = d.data();
-          if ((data.cashvanName || '').trim().toLowerCase() === cleanTarget && (data.quantity > 0 || data.cartonQuantity > 0 || data.packetQuantity > 0)) {
+          if ((data.cashvanName || '').trim().toLowerCase() === cleanTarget) {
             vanItems.push({ id: d.id, ...data });
           }
         });
-        setSelectedVanInventory(vanItems);
+        const merged = mergeCashvanInventoryItems(vanItems).sort(
+          (a, b) => (Number(b.quantity || 0) > 0 ? 1 : 0) - (Number(a.quantity || 0) > 0 ? 1 : 0)
+        );
+        setSelectedVanInventory(merged);
       },
       (error) => handleFirestoreError(error, OperationType.GET, 'cashvan_inventory')
     );
@@ -832,36 +840,15 @@ export default function WarehouseOrdersView() {
       for (const rItem of req.items) {
         const itemObj = items.find(i => i.id === rItem.itemId || i.name === rItem.name);
 
-        // Add to isolated cashvan inventory
-        const cInvRef = doc(db, 'cashvan_inventory', `${req.cashvanName}_${rItem.itemId}`);
-        const cInvSnap = await getDoc(cInvRef);
-        if (cInvSnap.exists()) {
-          const curInv = cInvSnap.data();
-          await updateDoc(cInvRef, {
-            quantity: (curInv.quantity || 0) + rItem.quantity,
-            unit: rItem.unit,
-            lastUpdated: Date.now()
-          });
-        } else {
-          await setDoc(cInvRef, {
-            cashvanName: req.cashvanName,
-            itemId: rItem.itemId,
-            name: rItem.name,
-            quantity: rItem.quantity,
-            unit: rItem.unit,
-            barcode: itemObj?.barcode || '',
-            costPrice: rItem.unit === 'packet' ? (itemObj?.packetCostPrice || 0) : (itemObj?.cartonCostPrice || 0),
-            sellingPrice: rItem.unit === 'packet' ? (itemObj?.packetSellingPrice || 0) : (itemObj?.cartonSellingPrice || 0),
-            wholesalePrice: rItem.unit === 'packet' ? (itemObj?.packetWholesalePrice || 0) : (itemObj?.cartonWholesalePrice || 0),
-            cartonCostPrice: itemObj?.cartonCostPrice || 0,
-            cartonSellingPrice: itemObj?.cartonSellingPrice || 0,
-            cartonWholesalePrice: itemObj?.cartonWholesalePrice || 0,
-            packetCostPrice: itemObj?.packetCostPrice || 0,
-            packetSellingPrice: itemObj?.packetSellingPrice || 0,
-            packetWholesalePrice: itemObj?.packetWholesalePrice || 0,
-            createdAt: Date.now()
-          });
-        }
+        // Add to isolated cashvan inventory (merges by normalized name + unit)
+        await upsertCashvanInventoryEntry({
+          cashvanName: req.cashvanName,
+          itemId: rItem.itemId,
+          name: rItem.name,
+          quantityDelta: rItem.quantity,
+          unit: rItem.unit === 'packet' ? 'packet' : 'carton',
+          itemObj
+        });
       }
 
       // 3. Mark Requisition Completed
@@ -1197,37 +1184,15 @@ export default function WarehouseOrdersView() {
           await updateDoc(itemRef, updatePayload);
         }
 
-        // 2. Add to isolated cashvan inventory
-        const cInvRef = doc(db, 'cashvan_inventory', `${selectedCashvan}_${cartItem.item.id}`);
-        const cInvSnap = await getDoc(cInvRef);
-        if (cInvSnap.exists()) {
-          const curInv = cInvSnap.data();
-          const curQty = curInv.quantity || 0;
-          await updateDoc(cInvRef, {
-            quantity: curQty + cartItem.quantity,
-            unit: cartItem.unit,
-            lastUpdated: Date.now()
-          });
-        } else {
-          await setDoc(cInvRef, {
-            cashvanName: selectedCashvan,
-            itemId: cartItem.item.id,
-            name: cartItem.item.name,
-            quantity: cartItem.quantity,
-            unit: cartItem.unit,
-            barcode: cartItem.item.barcode || '',
-            costPrice: cartItem.unit === 'packet' ? (cartItem.item.packetCostPrice || cartItem.item.costPrice || 0) : (cartItem.item.cartonCostPrice || cartItem.item.costPrice || 0),
-            sellingPrice: cartItem.unit === 'packet' ? (cartItem.item.packetSellingPrice || cartItem.item.sellingPrice || 0) : (cartItem.item.cartonSellingPrice || cartItem.item.sellingPrice || 0),
-            wholesalePrice: cartItem.unit === 'packet' ? (cartItem.item.packetWholesalePrice || cartItem.item.wholesalePrice || 0) : (cartItem.item.cartonWholesalePrice || cartItem.item.wholesalePrice || 0),
-            cartonCostPrice: cartItem.item.cartonCostPrice || 0,
-            cartonSellingPrice: cartItem.item.cartonSellingPrice || 0,
-            cartonWholesalePrice: cartItem.item.cartonWholesalePrice || 0,
-            packetCostPrice: cartItem.item.packetCostPrice || 0,
-            packetSellingPrice: cartItem.item.packetSellingPrice || 0,
-            packetWholesalePrice: cartItem.item.packetWholesalePrice || 0,
-            createdAt: Date.now()
-          });
-        }
+        // 2. Add to isolated cashvan inventory (merges by normalized name + unit)
+        await upsertCashvanInventoryEntry({
+          cashvanName: selectedCashvan,
+          itemId: cartItem.item.id,
+          name: cartItem.item.name,
+          quantityDelta: cartItem.quantity,
+          unit: cartItem.unit,
+          itemObj: cartItem.item
+        });
       }
 
       const createdTransfer: CashvanTransfer = {
@@ -1261,19 +1226,14 @@ export default function WarehouseOrdersView() {
           await updateDoc(itemRef, { quantity: currentTotal + tItem.quantity });
         }
 
-        // Deduct from cashvan
-        const cInvRef = doc(db, 'cashvan_inventory', `${deletingTransfer.cashvanName}_${tItem.itemId}`);
-        const cInvSnap = await getDoc(cInvRef);
-        if (cInvSnap.exists()) {
-          const curInv = cInvSnap.data();
-          const curQty = curInv.quantity || 0;
-          const newQty = Math.max(0, curQty - tItem.quantity);
-          if (newQty === 0) {
-            await deleteDoc(cInvRef);
-          } else {
-            await updateDoc(cInvRef, { quantity: newQty, lastUpdated: Date.now() });
-          }
-        }
+        // Deduct from cashvan (keeps 0 instead of deleting)
+        await upsertCashvanInventoryEntry({
+          cashvanName: deletingTransfer.cashvanName,
+          itemId: tItem.itemId,
+          name: tItem.name,
+          quantityDelta: -tItem.quantity,
+          unit: tItem.unit === 'packet' ? 'packet' : 'carton'
+        });
       }
 
       await deleteDoc(doc(db, 'cashvan_transfers', deletingTransfer.id));
@@ -2849,15 +2809,27 @@ export default function WarehouseOrdersView() {
                 type="button"
                 onClick={async () => {
                   try {
+                    const docsToClear: Array<{ id: string; itemId?: string; quantity: number }> =
+                      deletingVanItem.mergedDocs && deletingVanItem.mergedDocs.length > 0
+                        ? deletingVanItem.mergedDocs
+                        : [{ id: deletingVanItem.id, itemId: deletingVanItem.itemId, quantity: deletingVanItem.quantity || 0 }];
+
                     if (returnToWarehouseOnDelete) {
-                      const itemRef = doc(db, 'items', deletingVanItem.itemId);
-                      const itemSnap = await getDoc(itemRef);
-                      if (itemSnap.exists()) {
-                        const curQty = itemSnap.data().quantity || 0;
-                        await updateDoc(itemRef, { quantity: curQty + (deletingVanItem.quantity || 0) });
+                      for (const subDoc of docsToClear) {
+                        const targetId = subDoc.itemId || deletingVanItem.itemId;
+                        const subQty = Number(subDoc.quantity || 0);
+                        if (!targetId || subQty <= 0) continue;
+                        const itemRef = doc(db, 'items', targetId);
+                        const itemSnap = await getDoc(itemRef);
+                        if (itemSnap.exists()) {
+                          const curQty = itemSnap.data().quantity || 0;
+                          await updateDoc(itemRef, { quantity: curQty + subQty });
+                        }
                       }
                     }
-                    await deleteDoc(doc(db, 'cashvan_inventory', deletingVanItem.id));
+                    for (const subDoc of docsToClear) {
+                      await deleteDoc(doc(db, 'cashvan_inventory', subDoc.id));
+                    }
                     setDeletingVanItem(null);
                     alert('کاڵاکە لەناو ڤانەکە سڕایەوە');
                   } catch (err) {

@@ -13,6 +13,7 @@ import {
   ScheduleRotationConfig,
   getCalculatedWeekSchedule
 } from '../../lib/scheduleRotation';
+import { normalizeKurdishArabicText } from '../../lib/similaritySearch';
 
 const DAYS = [
   { id: '6', label: 'شەممە', color: 'border-indigo-200 bg-indigo-50/40 text-indigo-900' },
@@ -42,6 +43,8 @@ export default function AdminScheduleView() {
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [marketSearch, setMarketSearch] = useState<Record<string, string>>({});
+  const [globalMarketSearch, setGlobalMarketSearch] = useState('');
+  const [quickAssignDay, setQuickAssignDay] = useState<string>('6');
 
   useEffect(() => {
     let repsList: SalesRep[] = [];
@@ -534,13 +537,129 @@ export default function AdminScheduleView() {
               </div>
             </div>
 
+            {/* Global Market Search Bar for Schedule Assignment */}
+            <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-3">
+              <div className="flex flex-col md:flex-row md:items-center gap-3">
+                <div className="relative flex-1">
+                  <Search size={16} className="absolute right-3.5 top-3 text-slate-400" />
+                  <input
+                    type="text"
+                    value={globalMarketSearch}
+                    onChange={(e) => setGlobalMarketSearch(e.target.value)}
+                    placeholder="سێرچی مارکێت بۆ دیاریکردنی خشتەی سەردانی (ناوی مارکێت یان ناوچە)..."
+                    className="w-full pr-10 pl-8 py-2.5 bg-white border border-slate-300 rounded-xl text-xs sm:text-sm font-medium outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  {globalMarketSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setGlobalMarketSearch('')}
+                      className="absolute left-3 top-2.5 text-slate-400 hover:text-slate-600 text-xs font-bold"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-xs font-bold text-slate-600 whitespace-nowrap">زیادکردنی خێرا بۆ ڕۆژی:</span>
+                  <select
+                    value={quickAssignDay}
+                    onChange={(e) => setQuickAssignDay(e.target.value)}
+                    className="px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    {DAYS.map(d => (
+                      <option key={d.id} value={d.id}>{d.label}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {globalMarketSearch.trim() !== '' && (() => {
+                const normGlobal = normalizeKurdishArabicText(globalMarketSearch.trim());
+                const matchedMarkets = markets.filter(m =>
+                  normalizeKurdishArabicText(m.name || '').includes(normGlobal) ||
+                  normalizeKurdishArabicText(m.location || '').includes(normGlobal)
+                );
+                const selectedDayObj = DAYS.find(d => d.id === quickAssignDay);
+
+                return (
+                  <div className="bg-white border border-indigo-200 rounded-xl p-3 space-y-2 max-h-56 overflow-y-auto">
+                    <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 pb-1 border-b border-slate-100">
+                      <span>ئەنجامی سێرچ ({matchedMarkets.length} مارکێت)</span>
+                      <span>کلیک بکە بۆ زیادکردن بۆ {selectedDayObj?.label}</span>
+                    </div>
+                    {matchedMarkets.length === 0 ? (
+                      <div className="text-center text-xs text-slate-400 py-3 font-bold">
+                        هیچ مارکێتێک نەدۆزرایەوە بەم ناوە
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                        {matchedMarkets.map(m => {
+                          const assignedDays = DAYS.filter(d => (currentEditingSchedule[d.id] || []).includes(m.id));
+                          const isAlreadyInQuickDay = (currentEditingSchedule[quickAssignDay] || []).includes(m.id);
+                          return (
+                            <div
+                              key={m.id}
+                              className="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 bg-slate-50/70 hover:border-indigo-300 transition"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold text-slate-800 truncate flex items-center gap-1">
+                                  <Store size={12} className="text-indigo-500 shrink-0" />
+                                  <span className="truncate">{m.name}</span>
+                                </div>
+                                <div className="text-[10px] text-slate-500 truncate mt-0.5">
+                                  {m.location ? `${m.location}` : ''}
+                                  {assignedDays.length > 0 && (
+                                    <span className="text-emerald-700 font-bold">
+                                      {m.location ? ' • ' : ''}{assignedDays.map(d => d.label).join('، ')}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={isAlreadyInQuickDay}
+                                onClick={() => handleAddMarket(quickAssignDay, m.id)}
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 flex items-center gap-1 transition ${
+                                  isAlreadyInQuickDay
+                                    ? 'bg-emerald-100 text-emerald-700 cursor-default'
+                                    : 'bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer'
+                                }`}
+                              >
+                                {isAlreadyInQuickDay ? (
+                                  <>
+                                    <CheckCircle2 size={12} />
+                                    <span>زیادکراوە</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Plus size={12} />
+                                    <span>زیادکردن</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+
             {/* Days Grid for currently selected editing schedule */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {DAYS.map(day => {
                 const dayMarkets = currentEditingSchedule[day.id] || [];
-                const search = (marketSearch[day.id] || '').toLowerCase();
+                const rawDaySearch = (marketSearch[day.id] || '').trim();
+                const normDaySearch = normalizeKurdishArabicText(rawDaySearch);
                 const availableMarkets = markets.filter(
-                  m => !dayMarkets.includes(m.id) && (search === '' || m.name.toLowerCase().includes(search) || (m.location && m.location.toLowerCase().includes(search)))
+                  m =>
+                    !dayMarkets.includes(m.id) &&
+                    (normDaySearch === '' ||
+                      normalizeKurdishArabicText(m.name || '').includes(normDaySearch) ||
+                      normalizeKurdishArabicText(m.location || '').includes(normDaySearch))
                 );
 
                 return (
@@ -557,8 +676,58 @@ export default function AdminScheduleView() {
                     </div>
 
                     <div className="p-3.5 flex-1 flex flex-col space-y-3 bg-slate-50/50">
-                      {/* Add Market Selector */}
+                      {/* Per-Day Market Search + Quick Add */}
                       <div className="space-y-1.5">
+                        <div className="relative">
+                          <Search size={14} className="absolute right-3 top-2.5 text-slate-400" />
+                          <input
+                            type="text"
+                            value={marketSearch[day.id] || ''}
+                            onChange={(e) => setMarketSearch(prev => ({ ...prev, [day.id]: e.target.value }))}
+                            placeholder={`سێرچی مارکێت بۆ ${day.label}...`}
+                            className="w-full pr-8 pl-7 py-2 text-xs bg-white border border-slate-200 rounded-xl font-medium outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+                          {marketSearch[day.id] && (
+                            <button
+                              type="button"
+                              onClick={() => setMarketSearch(prev => ({ ...prev, [day.id]: '' }))}
+                              className="absolute left-2.5 top-2 text-slate-400 hover:text-slate-600 text-xs font-bold"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+
+                        {normDaySearch !== '' && (
+                          <div className="bg-white border border-indigo-200 rounded-xl max-h-36 overflow-y-auto divide-y divide-slate-100 shadow-xs">
+                            {availableMarkets.length === 0 ? (
+                              <div className="p-2.5 text-center text-[11px] text-slate-400 font-bold">
+                                مارکێت نەدۆزرایەوە
+                              </div>
+                            ) : (
+                              availableMarkets.slice(0, 15).map(m => (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() => {
+                                    handleAddMarket(day.id, m.id);
+                                    setMarketSearch(prev => ({ ...prev, [day.id]: '' }));
+                                  }}
+                                  className="w-full px-3 py-2 text-right hover:bg-indigo-50 transition flex items-center justify-between gap-2 text-xs cursor-pointer"
+                                >
+                                  <span className="font-bold text-slate-800 truncate">
+                                    {m.name} {m.location ? `(${m.location})` : ''}
+                                  </span>
+                                  <span className="text-[11px] font-bold text-indigo-600 flex items-center gap-0.5 shrink-0">
+                                    <Plus size={12} />
+                                    زیادکردن
+                                  </span>
+                                </button>
+                              ))
+                            )}
+                          </div>
+                        )}
+
                         <select
                           className="w-full px-3 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl font-medium outline-none focus:ring-2 focus:ring-indigo-500 shadow-2xs"
                           onChange={(e) => {
@@ -580,10 +749,19 @@ export default function AdminScheduleView() {
                       <div className="space-y-2 flex-1 max-h-72 overflow-y-auto pr-1">
                         {dayMarkets.map((marketId, idx) => {
                           const market = markets.find(m => m.id === marketId);
+                          const normGlobal = normalizeKurdishArabicText(globalMarketSearch.trim());
+                          const isHighlighted =
+                            normGlobal !== '' &&
+                            (normalizeKurdishArabicText(market?.name || '').includes(normGlobal) ||
+                              normalizeKurdishArabicText(market?.location || '').includes(normGlobal));
                           return (
                             <div
                               key={`${marketId}-${idx}`}
-                              className="flex justify-between items-center bg-white p-2.5 border border-slate-200 rounded-xl shadow-2xs hover:border-slate-300 transition"
+                              className={`flex justify-between items-center p-2.5 border rounded-xl shadow-2xs transition ${
+                                isHighlighted
+                                  ? 'bg-indigo-50 border-indigo-400 ring-1 ring-indigo-300'
+                                  : 'bg-white border-slate-200 hover:border-slate-300'
+                              }`}
                             >
                               <div className="flex items-center gap-2 min-w-0 pr-1">
                                 <span className="w-5 h-5 rounded-full bg-slate-100 text-slate-600 text-[11px] font-mono font-bold flex items-center justify-center shrink-0">

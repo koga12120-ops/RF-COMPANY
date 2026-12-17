@@ -7,7 +7,13 @@ import { CashvanRequisition, Item, CashvanReturn, CashvanReturnItem } from '../.
 import { Search, Plus, Send, Clock, CheckCircle2, Truck, ClipboardList, Package, Layers, RotateCcw, Printer, Edit2, Trash2, X, AlertTriangle, Check } from 'lucide-react';
 import { format } from 'date-fns';
 import { renderReceiptHeaderHtml, printHtml } from '../../lib/statementPrinter';
-import { deductWarehouseStock, restoreWarehouseStock } from '../../lib/invoiceSync';
+import {
+  deductWarehouseStock,
+  restoreWarehouseStock,
+  mergeCashvanInventoryItems,
+  upsertCashvanInventoryEntry,
+  deductFromMergedCashvanInventory
+} from '../../lib/invoiceSync';
 import { normalizeKurdishArabicText } from '../../lib/similaritySearch';
 
 export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorder?: boolean }) {
@@ -101,13 +107,16 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
       qInv,
       (snapshot) => {
         const data: any[] = [];
-        snapshot.forEach(doc => {
-          const invData = doc.data();
-          if ((invData.cashvanName || '').trim().toLowerCase() === cleanTarget && (invData.quantity || 0) > 0) {
-            data.push({ id: doc.id, ...invData });
+        snapshot.forEach(docSnap => {
+          const invData = docSnap.data();
+          if ((invData.cashvanName || '').trim().toLowerCase() === cleanTarget) {
+            data.push({ id: docSnap.id, ...invData });
           }
         });
-        setInventory(data);
+        const merged = mergeCashvanInventoryItems(data).sort(
+          (a, b) => (Number(b.quantity || 0) > 0 ? 1 : 0) - (Number(a.quantity || 0) > 0 ? 1 : 0)
+        );
+        setInventory(merged);
         setLoading(false);
       },
       (error) => {
@@ -210,7 +219,9 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
       }
     });
 
-    return Array.from(map.values()).filter(ag => (ag.totalCartons > 0 || ag.totalPackets > 0));
+    return Array.from(map.values()).sort(
+      (a, b) => ((b.totalCartons > 0 || b.totalPackets > 0) ? 1 : 0) - ((a.totalCartons > 0 || a.totalPackets > 0) ? 1 : 0)
+    );
   }, [warehouseItems]);
 
   const filteredWarehouseItems = useMemo(() => {
@@ -223,6 +234,7 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
 
   const filteredVanForReturn = useMemo(() => {
     return inventory.filter(item =>
+      (item.quantity || 0) > 0 &&
       item.name?.toLowerCase().includes(returnSearch.toLowerCase())
     );
   }, [inventory, returnSearch]);
@@ -313,6 +325,10 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
 
   // Return to Warehouse Handlers
   const addReturnItem = (vanItem: any) => {
+    if ((vanItem.quantity || 0) <= 0) {
+      alert('بڕی ئەم کاڵایە لەناو ڤان سفرە (0)');
+      return;
+    }
     const existing = returnCart.find(c => (c.vanItem.itemId || c.vanItem.id) === (vanItem.itemId || vanItem.id));
     if (existing) {
       if (existing.quantity < (vanItem.quantity || 0)) {
@@ -358,21 +374,10 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
 
       const totalValue = returnItems.reduce((acc, it) => acc + (it.price * it.quantity), 0);
 
-      // 1. Update Van Inventory (deduct returned quantities)
+      // 1. Update Van Inventory (deduct returned quantities across merged docs, never delete 0)
       for (const rItem of returnCart) {
         const itemId = rItem.vanItem.itemId || rItem.vanItem.id;
-        const vanInvDocId = `${activeCashvanName}_${itemId}`;
-        const vanDocRef = doc(db, 'cashvan_inventory', vanInvDocId);
-        const vanDocSnap = await getDoc(vanDocRef);
-        
-        if (vanDocSnap.exists()) {
-          const currentQty = vanDocSnap.data().quantity || 0;
-          const newQty = Math.max(0, currentQty - rItem.quantity);
-          await updateDoc(vanDocRef, {
-            quantity: newQty,
-            lastUpdated: Date.now()
-          });
-        }
+        await deductFromMergedCashvanInventory(rItem.vanItem, rItem.quantity);
 
         // 2. Increase Warehouse items collection
         const whItemRef = doc(db, 'items', itemId);
@@ -691,17 +696,15 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
         const diff = newQty - oldQty; // if diff > 0, more returned (deduct from van, add to warehouse). if diff < 0, less returned.
 
         if (diff !== 0) {
-          // Van inventory adjustment
-          const vanDocId = `${activeCashvanName}_${itId}`;
-          const vanRef = doc(db, 'cashvan_inventory', vanDocId);
-          const vanSnap = await getDoc(vanRef);
-          if (vanSnap.exists()) {
-            const curVanQty = vanSnap.data().quantity || 0;
-            await updateDoc(vanRef, {
-              quantity: Math.max(0, curVanQty - diff),
-              lastUpdated: Date.now()
-            });
-          }
+          // Van inventory adjustment (merges & floors at 0)
+          const itemObj = editReturnItems.find(i => i.itemId === itId) || editingReturn.items.find(i => i.itemId === itId);
+          await upsertCashvanInventoryEntry({
+            cashvanName: activeCashvanName,
+            itemId: itId,
+            name: itemObj?.name || '',
+            quantityDelta: -diff,
+            unit: itemObj?.unit === 'packet' ? 'packet' : 'carton'
+          });
 
           // Warehouse items adjustment
           const whRef = doc(db, 'items', itId);
@@ -748,16 +751,13 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
       // Revert items: add back to van, deduct from warehouse
       for (const it of deletingReturn.items) {
         // Van inventory
-        const vanDocId = `${activeCashvanName}_${it.itemId}`;
-        const vanRef = doc(db, 'cashvan_inventory', vanDocId);
-        const vanSnap = await getDoc(vanRef);
-        if (vanSnap.exists()) {
-          const curVanQty = vanSnap.data().quantity || 0;
-          await updateDoc(vanRef, {
-            quantity: curVanQty + it.quantity,
-            lastUpdated: Date.now()
-          });
-        }
+        await upsertCashvanInventoryEntry({
+          cashvanName: activeCashvanName,
+          itemId: it.itemId,
+          name: it.name,
+          quantityDelta: it.quantity,
+          unit: it.unit === 'packet' ? 'packet' : 'carton'
+        });
 
         // Warehouse item
         const whRef = doc(db, 'items', it.itemId);
@@ -946,12 +946,13 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
                         <div className="font-bold text-sm text-slate-800 line-clamp-1">{item.name}</div>
                         <button
                           type="button"
+                          disabled={(item.quantity || 0) <= 0}
                           onClick={() => {
                             addReturnItem(item);
                             setIsReturnModalOpen(true);
                           }}
                           title="گەڕاندنەوەی ئەم کاڵایە بۆ کۆگا"
-                          className="text-rose-600 hover:bg-rose-50 p-1 rounded-lg text-[11px] font-bold flex items-center gap-1"
+                          className="text-rose-600 hover:bg-rose-50 p-1 rounded-lg text-[11px] font-bold flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                           <RotateCcw size={13} />
                           <span>گەڕاندنەوە</span>
@@ -960,8 +961,8 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
                     </div>
 
                     <div className="mt-3 pt-2.5 border-t border-slate-100 flex justify-between items-center">
-                      <span className="text-xs font-bold text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-lg">
-                        {item.quantity} {currentUnit}
+                      <span className={`text-xs font-bold px-2.5 py-1 rounded-lg ${(item.quantity || 0) <= 0 ? 'text-rose-700 bg-rose-50' : 'text-indigo-700 bg-indigo-50'}`}>
+                        {item.quantity || 0} {currentUnit} {(item.quantity || 0) <= 0 ? '(تەواوبووە)' : ''}
                       </span>
                       <span className="text-xs font-bold text-emerald-700 font-mono" dir="ltr">
                         {price.toLocaleString()} د.ع
@@ -1120,9 +1121,15 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 mt-2 text-xs">
-                      <span className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-lg font-mono">
-                        لە کۆگا: {item.totalCartons > 0 ? `${item.totalCartons} کارتۆن` : ''} {item.totalPackets > 0 ? `${item.totalPackets} پاکەت` : ''}
-                      </span>
+                      {item.totalCartons <= 0 && item.totalPackets <= 0 ? (
+                        <span className="text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-lg font-mono">
+                          لە کۆگا: 0 (تەواوبووە)
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-lg font-mono">
+                          لە کۆگا: {item.totalCartons > 0 ? `${item.totalCartons} کارتۆن` : ''} {item.totalPackets > 0 ? `${item.totalPackets} پاکەت` : ''}
+                        </span>
+                      )}
                       {item.invoicesCount > 1 && (
                         <span className="text-[10px] text-indigo-700 bg-indigo-50 border border-indigo-100 px-1.5 py-0.5 rounded font-bold">
                           کۆی {item.invoicesCount} وەسڵ
@@ -1170,11 +1177,12 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
                     {currentQty === 0 ? (
                       <button
                         type="button"
+                        disabled={item.totalCartons <= 0 && item.totalPackets <= 0}
                         onClick={() => addPreOrderItem(item, 1)}
-                        className="w-full py-2 bg-indigo-50 hover:bg-indigo-600 hover:text-white text-indigo-700 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 border border-indigo-200 shadow-2xs"
+                        className="w-full py-2 bg-indigo-50 hover:bg-indigo-600 hover:text-white text-indigo-700 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 border border-indigo-200 shadow-2xs disabled:opacity-45 disabled:cursor-not-allowed"
                       >
                         <Plus size={15} />
-                        <span>داواکردن</span>
+                        <span>{item.totalCartons <= 0 && item.totalPackets <= 0 ? 'لە کۆگا نەماوە (0)' : 'داواکردن'}</span>
                       </button>
                     ) : (
                       <div>

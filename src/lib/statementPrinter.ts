@@ -2211,13 +2211,97 @@ export interface WarehouseStockSummaryPrintData {
   totalPacketsAll?: number;
   totalPacketBonusAll?: number;
   date?: number;
+  simpleAuditOnly?: boolean;
 }
 
 export function printWarehouseStockSummaryPopup(data: WarehouseStockSummaryPrintData) {
   const settings = getCompanySettings();
   const cName = settings.name || 'کۆمپانیای RF';
-  const cPhone = settings.phone || '07506144894';
   const dateStr = format(data.date || Date.now(), 'yyyy/MM/dd HH:mm');
+
+  if (data.simpleAuditOnly) {
+    const auditRows = data.items.map((it, idx) => {
+      const qtyParts: string[] = [];
+      if (it.totalCartons > 0) {
+        qtyParts.push(`${it.totalCartons.toLocaleString()} کارتۆن`);
+      }
+      if ((it.totalPackets || 0) > 0) {
+        qtyParts.push(`${(it.totalPackets || 0).toLocaleString()} پاکەت`);
+      }
+      const qtyStr = qtyParts.length > 0 ? qtyParts.join(' و ') : '0';
+
+      return `
+        <tr>
+          <td style="text-align: center; color: #000000; font-family: monospace; padding: 8px; font-weight: 900;">${idx + 1}</td>
+          <td style="font-weight: 900; color: #000000; padding: 8px; font-size: 14px;">${it.name}</td>
+          <td style="text-align: center; font-weight: 900; color: #172554; padding: 8px; font-family: monospace; font-size: 14px;" dir="rtl">
+            ${qtyStr}
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    const auditHtml = `
+      <!DOCTYPE html>
+      <html dir="rtl" lang="ckb">
+        <head>
+          <meta charset="utf-8" />
+          <title>جەردی کۆگا</title>
+          <style>
+            @page { size: A4 portrait; margin: 12mm; }
+            * { box-sizing: border-box; }
+            body { font-family: system-ui, -apple-system, sans-serif; direction: rtl; margin: 0; padding: 12px; color: #000000; background: #fff; font-weight: 700; }
+            .container { width: 100%; }
+            .audit-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 3px solid #1e3a8a; padding-bottom: 10px; margin-bottom: 14px; }
+            .audit-title { font-size: 22px; font-weight: 900; color: #172554; }
+            .audit-meta { font-size: 12.5px; font-weight: 800; color: #334155; }
+            table { width: 100%; border-collapse: collapse; font-size: 13.5px; margin-bottom: 14px; }
+            th { background: #1e3a8a; border: 1.5px solid #000000; padding: 9px 10px; font-weight: 900; color: #ffffff; text-align: right; }
+            td { border: 1.5px solid #334155; color: #000000; font-weight: 800; }
+            .summary-card { background: #ffffff; border: 2px solid #1e3a8a; border-radius: 10px; padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; font-size: 14px; font-weight: 900; }
+            @media print { body { padding: 0; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="audit-header">
+              <div>
+                <div class="audit-title">جەردی کۆگا — ${cName}</div>
+                <div class="audit-meta">ناوی کاڵا و بڕی کاڵا (${data.items.length} جۆر کاڵا)</div>
+              </div>
+              <div class="audit-meta" dir="ltr">${dateStr}</div>
+            </div>
+
+            <table>
+              <thead>
+                <tr>
+                  <th style="width: 45px; text-align: center;">#</th>
+                  <th>ناوی کاڵا</th>
+                  <th style="width: 220px; text-align: center;">بڕی کاڵا</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${auditRows}
+              </tbody>
+            </table>
+
+            <div class="summary-card">
+              <span>کۆی گشتی بڕی کاڵاکانی کۆگا:</span>
+              <span dir="rtl">
+                ${data.totalCartonsAll.toLocaleString()} کارتۆن${(data.totalPacketsAll || 0) > 0 ? ` و ${(data.totalPacketsAll || 0).toLocaleString()} پاکەت` : ''}
+              </span>
+            </div>
+          </div>
+          <script>
+            window.onload = () => window.print();
+          </script>
+        </body>
+      </html>
+    `;
+
+    printHtml(auditHtml, { isThermal: false });
+    return;
+  }
 
   const rows = data.items.map((it, idx) => {
     const cPurchased = Math.max(0, it.totalCartons - (it.totalCartonBonus || 0));

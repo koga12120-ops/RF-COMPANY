@@ -83,18 +83,43 @@ export function getAutocompleteItemSuggestions(
   const normQ = normalizeKurdishArabicText(clean);
   if (!normQ) return [];
 
+  // Deduplicate catalog by normalized name, preferring batches that carry prices/stock
+  const bestByName = new Map<string, Item>();
+  allItems.forEach((item) => {
+    const rawName = (item.name || '').trim();
+    if (!rawName) return;
+    const normName = normalizeKurdishArabicText(rawName);
+    if (!normName) return;
+
+    const existing = bestByName.get(normName);
+    if (!existing) {
+      bestByName.set(normName, item);
+      return;
+    }
+
+    const existingScore =
+      ((existing.cartonSellingPrice || existing.sellingPrice || existing.packetSellingPrice || 0) > 0 ? 10 : 0) +
+      ((existing.cartonCostPrice || existing.costPrice || existing.packetCostPrice || 0) > 0 ? 5 : 0) +
+      ((existing.quantity || 0) > 0 ? 2 : 0) +
+      ((existing.createdAt || 0) > (item.createdAt || 0) ? 1 : 0);
+
+    const candidateScore =
+      ((item.cartonSellingPrice || item.sellingPrice || item.packetSellingPrice || 0) > 0 ? 10 : 0) +
+      ((item.cartonCostPrice || item.costPrice || item.packetCostPrice || 0) > 0 ? 5 : 0) +
+      ((item.quantity || 0) > 0 ? 2 : 0) +
+      ((item.createdAt || 0) > (existing.createdAt || 0) ? 1 : 0);
+
+    if (candidateScore > existingScore) {
+      bestByName.set(normName, item);
+    }
+  });
+
   const seenNames = new Set<string>();
   const startsWithMatches: { item: Item; score: number }[] = [];
   const wordStartsMatches: { item: Item; score: number }[] = [];
   const containsMatches: { item: Item; score: number }[] = [];
 
-  allItems.forEach((item) => {
-    const rawName = (item.name || '').trim();
-    if (!rawName) return;
-
-    const normName = normalizeKurdishArabicText(rawName);
-    if (seenNames.has(normName)) return; // Avoid duplicate names in suggestions
-
+  bestByName.forEach((item, normName) => {
     const words = normName.split(' ').filter(Boolean);
 
     // 1. Starts with query (highest priority for "هەر پیتی یەکەم لێدەم")
@@ -128,6 +153,18 @@ export function getAutocompleteItemSuggestions(
     ...wordStartsMatches.map((m) => m.item),
     ...containsMatches.map((m) => m.item)
   ];
+
+  if (combined.length < limitCount && normQ.length >= 2) {
+    const fuzzy = findSimilarItems(clean, '', Array.from(bestByName.values()), undefined, 45);
+    for (const match of fuzzy) {
+      const normName = normalizeKurdishArabicText(match.item.name || '');
+      if (!seenNames.has(normName)) {
+        seenNames.add(normName);
+        combined.push(match.item);
+      }
+      if (combined.length >= limitCount) break;
+    }
+  }
 
   return combined.slice(0, limitCount);
 }

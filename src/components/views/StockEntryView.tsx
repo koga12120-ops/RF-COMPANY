@@ -410,32 +410,38 @@ export default function StockEntryView({ role, onNavigateToInventory }: StockEnt
                     <span>کاڵاکانی کۆگا (کلیک بکە بۆ دیاریکردن):</span>
                     <span className="font-mono text-indigo-600 font-black">{autocompleteSuggestions.length} ئایتم</span>
                   </div>
-                  {autocompleteSuggestions.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        handleSelectAutocompleteItem(item);
-                      }}
-                      className="w-full px-3.5 py-2.5 text-right hover:bg-indigo-50/70 transition flex items-center justify-between gap-2 cursor-pointer group"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-bold text-sm text-slate-800 group-hover:text-indigo-700 truncate">
-                          {item.name}
+                  {autocompleteSuggestions.map((item) => {
+                    const itemStock = Number(item.quantity || 0);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectAutocompleteItem(item);
+                        }}
+                        className="w-full px-3.5 py-2.5 text-right hover:bg-indigo-50/70 transition flex items-center justify-between gap-2 cursor-pointer group"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-sm text-slate-800 group-hover:text-indigo-700 truncate">
+                            {item.name}
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-2 truncate">
+                            {item.supplier && <span className="truncate">کۆمپانیا: {item.supplier}</span>}
+                            <span className={`font-mono font-bold ${itemStock <= 0 ? 'text-rose-600' : 'text-emerald-700'}`}>
+                              کۆگا: {itemStock}
+                            </span>
+                          </div>
                         </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-2 truncate">
-                          {item.supplier && <span className="truncate">کۆمپانیا: {item.supplier}</span>}
-                        </div>
-                      </div>
 
-                      <div className="text-left shrink-0">
-                        <span className="text-xs font-mono font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100">
-                          {(item.cartonSellingPrice || item.sellingPrice || 0).toLocaleString()} د.ع
-                        </span>
-                      </div>
-                    </button>
-                  ))}
+                        <div className="text-left shrink-0">
+                          <span className="text-xs font-mono font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100">
+                            {(item.cartonSellingPrice || item.sellingPrice || 0).toLocaleString()} د.ع
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>

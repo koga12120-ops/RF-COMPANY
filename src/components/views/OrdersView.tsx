@@ -12,7 +12,15 @@ import { printDailyRepReceiptPopup, generateStatementHtml, printPaymentReceiptPo
 import { getNextInvoiceNumber } from '../../lib/invoiceSequence';
 import { getStoredSession } from '../../lib/authService';
 import { getCompanySettings } from '../../lib/companySettings';
-import { deductWarehouseStock, restoreWarehouseStock, restoreCashvanSaleInventory, syncCashvanSaleInventoryEdit, deleteCashvanSaleTransactions } from '../../lib/invoiceSync';
+import {
+  deductWarehouseStock,
+  restoreWarehouseStock,
+  restoreCashvanSaleInventory,
+  syncCashvanSaleInventoryEdit,
+  deleteCashvanSaleTransactions,
+  mergeCashvanInventoryItems,
+  deductFromMergedCashvanInventory
+} from '../../lib/invoiceSync';
 import { normalizeKurdishArabicText } from '../../lib/similaritySearch';
 
 interface ActivityItem {
@@ -312,14 +320,17 @@ export default function OrdersView({
       qInv,
       (snapshot) => {
         const data: any[] = [];
-        snapshot.forEach(doc => {
-          const invData = doc.data();
+        snapshot.forEach(docSnap => {
+          const invData = docSnap.data();
           const invVan = (invData.cashvanName || '').trim().toLowerCase();
-          if (invVan === cleanRep && (invData.quantity || 0) > 0) {
-            data.push({ id: doc.id, ...invData });
+          if (invVan === cleanRep) {
+            data.push({ id: docSnap.id, ...invData });
           }
         });
-        setVanInventory(data);
+        const merged = mergeCashvanInventoryItems(data).sort(
+          (a, b) => (Number(b.quantity || 0) > 0 ? 1 : 0) - (Number(a.quantity || 0) > 0 ? 1 : 0)
+        );
+        setVanInventory(merged);
       },
       (error) => handleFirestoreError(error, OperationType.GET, 'cashvan_inventory')
     );
@@ -427,7 +438,9 @@ export default function OrdersView({
       }
     });
 
-    return Array.from(map.values()).filter(ag => (ag.totalCartons > 0 || ag.totalPackets > 0));
+    return Array.from(map.values()).sort(
+      (a, b) => ((b.totalCartons > 0 || b.totalPackets > 0) ? 1 : 0) - ((a.totalCartons > 0 || a.totalPackets > 0) ? 1 : 0)
+    );
   }, [items]);
 
   const filteredWarehouseItems = useMemo(() => {
@@ -1578,17 +1591,11 @@ export default function OrdersView({
 
       const docRef = await addDoc(collection(db, 'cashvan_sales'), saleData);
 
-      // Deduct from isolated cashvan_inventory (regular + gift)
+      // Deduct from isolated cashvan_inventory across merged docs (regular + gift, never deleting 0)
       for (const cartItem of vanCart) {
         const totalDeduct = (cartItem.cartQty || 0) + (cartItem.giftQty || 0);
         if (totalDeduct > 0) {
-          const itemRef = doc(db, 'cashvan_inventory', cartItem.id);
-          const itemSnap = await getDoc(itemRef);
-          if (itemSnap.exists()) {
-            const currentQty = itemSnap.data().quantity || 0;
-            const newQty = Math.max(0, Math.round((currentQty - totalDeduct) * 1000) / 1000);
-            await updateDoc(itemRef, { quantity: newQty });
-          }
+          await deductFromMergedCashvanInventory(cartItem, totalDeduct);
         }
       }
 
@@ -2871,9 +2878,15 @@ export default function OrdersView({
                     <div className="flex-1 min-w-0">
                       <h4 className="text-xs sm:text-sm font-bold text-slate-800 line-clamp-1">{item.name}</h4>
                       <div className="text-[11px] text-slate-500 mt-1 flex flex-wrap items-center gap-1.5">
-                        <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-md font-mono font-bold text-[11px]">
-                          کۆگا: {item.totalCartons > 0 ? `${item.totalCartons} کارتۆن` : ''} {item.totalPackets > 0 ? `${item.totalPackets} پاکەت` : ''}
-                        </span>
+                        {item.totalCartons <= 0 && item.totalPackets <= 0 ? (
+                          <span className="bg-rose-50 text-rose-700 border border-rose-200 px-2 py-0.5 rounded-md font-mono font-bold text-[11px]">
+                            کۆگا: 0 (تەواوبووە)
+                          </span>
+                        ) : (
+                          <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-md font-mono font-bold text-[11px]">
+                            کۆگا: {item.totalCartons > 0 ? `${item.totalCartons} کارتۆن` : ''} {item.totalPackets > 0 ? `${item.totalPackets} پاکەت` : ''}
+                          </span>
+                        )}
                         {item.invoicesCount > 1 && (
                           <span className="bg-indigo-50 text-indigo-700 border border-indigo-100 px-1.5 py-0.5 rounded font-bold text-[10px]">
                             {item.invoicesCount} وەسڵ
@@ -2944,15 +2957,22 @@ export default function OrdersView({
                   {totalItemCount === 0 ? (
                     <button
                       type="button"
+                      disabled={item.totalCartons <= 0 && item.totalPackets <= 0}
                       onClick={() => handleAddItemToOrder(item)}
-                      className={`w-full py-2 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition active:scale-98 border ${
+                      className={`w-full py-2 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition active:scale-98 border disabled:opacity-45 disabled:cursor-not-allowed ${
                         isOrderGiftMode
                           ? 'bg-yellow-400 hover:bg-yellow-500 text-yellow-950 border-yellow-500 shadow-xs'
                           : 'bg-indigo-50 hover:bg-indigo-600 hover:text-white text-indigo-700 border-indigo-200 hover:border-indigo-600'
                       }`}
                     >
                       {isOrderGiftMode ? <Gift size={15} /> : <Plus size={15} />}
-                      <span>{isOrderGiftMode ? 'زیادکردن وەک هەدیە' : 'زیادکردن'}</span>
+                      <span>
+                        {item.totalCartons <= 0 && item.totalPackets <= 0
+                          ? 'لە کۆگا نەماوە (0)'
+                          : isOrderGiftMode
+                          ? 'زیادکردن وەک هەدیە'
+                          : 'زیادکردن'}
+                      </span>
                     </button>
                   ) : (
                     <div>
@@ -3163,9 +3183,7 @@ export default function OrdersView({
     const totalPacketCount = vanCart.filter(c => c.unit === 'packet').reduce((acc, curr) => acc + (curr.cartQty || 0), 0);
     const totalPacketGifts = vanCart.filter(c => c.unit === 'packet').reduce((acc, curr) => acc + (curr.giftQty || 0), 0);
 
-    const filteredVanItems = vanInventory.filter(
-      i => (i.quantity || 0) > 0
-    );
+    const filteredVanItems = vanInventory;
 
     return (
       <div className="space-y-4 animate-in fade-in zoom-in-98 duration-200 pb-28">
@@ -3264,7 +3282,12 @@ export default function OrdersView({
                     <div className="flex-1 min-w-0">
                       <h4 className="text-xs sm:text-sm font-bold text-slate-800 line-clamp-1">{item.name}</h4>
                       <div className="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-2">
-                        <span>لە ڤان: <strong className="text-slate-700 font-mono font-bold">{item.quantity} {unitLabel}</strong></span>
+                        <span>
+                          لە ڤان:{' '}
+                          <strong className={`font-mono font-bold ${(item.quantity || 0) <= 0 ? 'text-rose-600' : 'text-slate-700'}`}>
+                            {item.quantity || 0} {unitLabel} {(item.quantity || 0) <= 0 ? '(تەواوبووە)' : ''}
+                          </strong>
+                        </span>
                         {currentGiftQty > 0 && (
                           <span className="bg-yellow-200 text-yellow-900 px-1.5 py-0.5 rounded-md font-black text-[10px]">
                             {currentGiftQty} هەدیە
@@ -3289,15 +3312,22 @@ export default function OrdersView({
                   {totalItemCount === 0 ? (
                     <button
                       type="button"
+                      disabled={(item.quantity || 0) <= 0}
                       onClick={() => addToVanCart(item)}
-                      className={`w-full py-2 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition active:scale-98 border ${
+                      className={`w-full py-2 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition active:scale-98 border disabled:opacity-45 disabled:cursor-not-allowed ${
                         isVanGiftMode
                           ? 'bg-yellow-400 hover:bg-yellow-500 text-yellow-950 border-yellow-500 shadow-xs'
                           : 'bg-amber-50 hover:bg-amber-600 hover:text-white text-amber-900 border-amber-200 hover:border-amber-600'
                       }`}
                     >
                       {isVanGiftMode ? <Gift size={15} /> : <Plus size={15} />}
-                      <span>{isVanGiftMode ? 'زیادکردن وەک هەدیە' : 'زیادکردن'}</span>
+                      <span>
+                        {(item.quantity || 0) <= 0
+                          ? 'لە ڤان نەماوە (0)'
+                          : isVanGiftMode
+                          ? 'زیادکردن وەک هەدیە'
+                          : 'زیادکردن'}
+                      </span>
                     </button>
                   ) : (
                     <div>
