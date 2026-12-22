@@ -8,7 +8,7 @@ import {
   Plus, TrendingUp, TrendingDown, DollarSign, Trash2, Calendar, Archive, Clock, 
   ShoppingBag, Printer, FileText, PackagePlus, PackageMinus, Receipt, Building2, 
   Store, CreditCard, Edit2, X, Search, CheckCircle, Tag, Wallet, Sparkles,
-  ChevronDown, ChevronUp, Layers, Boxes
+  ChevronDown, ChevronUp, Layers, Boxes, Gift
 } from 'lucide-react';
 import ConfirmModal from '../common/ConfirmModal';
 import { printStatementPopup, renderReceiptHeaderHtml, printExpenseVoucherPopup, printExpensesListReportPopup, printHtml } from '../../lib/statementPrinter';
@@ -259,6 +259,36 @@ export default function LedgerView() {
 
   const { t: fTrans, o: fOrders, c: fCashvan } = filteredData;
 
+  const getItemGiftCount = (item: any): number => {
+    if (!item) return 0;
+    const qty = Number(item.quantity) || 0;
+    const explicitGift = Number(item.giftQuantity ?? item.giftQty ?? 0) || 0;
+    const isGiftLine = Boolean(
+      item.isGift ||
+      (item.name && String(item.name).includes('(هەدیە)')) ||
+      Number(item.price) === 0
+    );
+    if (isGiftLine) {
+      return qty > 0 ? qty : explicitGift;
+    }
+    return explicitGift;
+  };
+
+  const extractGiftDetails = (itemList: any[] | undefined) => {
+    const gifts: { name: string; quantity: number; unit?: string }[] = [];
+    (itemList || []).forEach(it => {
+      const count = getItemGiftCount(it);
+      if (count > 0) {
+        gifts.push({
+          name: String(it.name || '').replace(' (هەدیە)', '').trim(),
+          quantity: count,
+          unit: it.unit
+        });
+      }
+    });
+    return gifts;
+  };
+
   const deals = useMemo(() => {
     let list: any[] = [];
     const seenInvoices = new Set<string>();
@@ -270,6 +300,8 @@ export default function LedgerView() {
       const invKey = inv ? String(inv).trim() : null;
       if (invKey) seenInvoices.add(invKey);
 
+      const gifts = extractGiftDetails(o.items);
+      const giftCount = gifts.reduce((acc, g) => acc + g.quantity, 0);
       const isDebt = o.paymentStatus === 'debt' || o.paymentType === 'debt' || o.paymentMethod === 'debt' || (o.type && String(o.type).includes('debt'));
       list.push({
         id: o.id,
@@ -286,7 +318,9 @@ export default function LedgerView() {
         invoiceNumber: inv ? `#${inv}` : ('ORD-' + o.id.slice(-4).toUpperCase()),
         invoiceNo: inv,
         isDeleted: o.status === 'deleted',
-        deletedBy: o.deletedBy || ''
+        deletedBy: o.deletedBy || '',
+        gifts,
+        giftCount
       });
     });
 
@@ -298,6 +332,8 @@ export default function LedgerView() {
       if (invKey) seenInvoices.add(invKey);
       seenSaleIds.add(c.id);
 
+      const gifts = extractGiftDetails(c.items);
+      const giftCount = gifts.reduce((acc, g) => acc + g.quantity, 0);
       const isWithoutReceipt = c.withReceipt === false || c.receiptMode === 'without_receipt' || (!c.invoiceNo && !c.invoiceId);
       const isDebt = c.paymentType === 'debt' || c.paymentStatus === 'debt' || c.paymentMethod === 'debt' || (c.type && String(c.type).includes('debt'));
       list.push({
@@ -315,7 +351,9 @@ export default function LedgerView() {
         invoiceNumber: inv ? `#${inv}` : (isWithoutReceipt ? 'بێ وەسڵ (بێ فاتورە)' : ('CASH-' + c.id.slice(-4).toUpperCase())),
         invoiceNo: inv,
         isDeleted: c.status === 'deleted',
-        deletedBy: c.deletedBy || ''
+        deletedBy: c.deletedBy || '',
+        gifts,
+        giftCount
       });
     });
 
@@ -439,6 +477,8 @@ export default function LedgerView() {
       date: number;
       totalAmount: number;
       itemsCount: number;
+      giftCount: number;
+      gifts: { name: string; quantity: number; unit?: string }[];
       isDeleted: boolean;
       deletedBy: string;
       items: any[];
@@ -460,6 +500,9 @@ export default function LedgerView() {
         key = `DEAL_${d.id}`;
       }
 
+      const dGifts: { name: string; quantity: number; unit?: string }[] = Array.isArray(d.gifts) ? d.gifts : [];
+      const dGiftCount = Number(d.giftCount) || 0;
+
       const existing = map.get(key);
       if (!existing) {
         map.set(key, {
@@ -475,6 +518,8 @@ export default function LedgerView() {
           date: d.date,
           totalAmount: d.isDeleted ? 0 : (d.amount || 0),
           itemsCount: 1,
+          giftCount: d.isDeleted ? 0 : dGiftCount,
+          gifts: d.isDeleted ? [] : [...dGifts],
           isDeleted: d.isDeleted,
           deletedBy: d.deletedBy,
           items: [d]
@@ -484,6 +529,10 @@ export default function LedgerView() {
         existing.itemsCount += 1;
         if (!d.isDeleted) {
           existing.totalAmount += (d.amount || 0);
+          existing.giftCount += dGiftCount;
+          if (dGifts.length > 0) {
+            existing.gifts.push(...dGifts);
+          }
         }
         if (d.date > existing.date) {
           existing.date = d.date;
@@ -714,6 +763,15 @@ export default function LedgerView() {
   // 7. قازانجی سافی
   const netProfit = totalIncome - calculateTotal(fTrans, ['expense', 'company_cash', 'company_paid_debt', 'return_expense']);
   const realProfit = (ordersProfit + cashvanProfit) - manualExpenses - returnProfitsLost;
+
+  // 8. کۆی دیاری / هەدیەی مەندووب و کاشڤان
+  const totalGiftsRep = fOrders
+    .filter(o => o.status !== 'deleted')
+    .reduce((acc, o) => acc + (o.items || []).reduce((s: number, it: any) => s + getItemGiftCount(it), 0), 0);
+  const totalGiftsCashvan = fCashvan
+    .filter(c => c.status !== 'deleted')
+    .reduce((acc, c) => acc + (c.items || []).reduce((s: number, it: any) => s + getItemGiftCount(it), 0), 0);
+  const totalGiftsAll = totalGiftsRep + totalGiftsCashvan;
 
   // Generate years from 2024 to 2035
   const years = Array.from({ length: 12 }, (_, i) => 2024 + i);
@@ -1063,7 +1121,7 @@ export default function LedgerView() {
       </div>
 
       {/* Stats Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* قازانجی سافی */}
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex items-center gap-3.5 hover:shadow-md transition">
           <div className="p-3 bg-indigo-100 text-indigo-600 rounded-xl shrink-0">
@@ -1152,6 +1210,22 @@ export default function LedgerView() {
             <div className="text-xs text-slate-500 mb-0.5 font-medium truncate">بە قەرز براوە (مارکێت)</div>
             <div className="text-lg font-bold text-purple-600 tracking-tight" dir="ltr">{totalMarketDebt.toLocaleString()}</div>
             <div className="text-[11px] text-slate-400 mt-0.5 truncate" dir="ltr">ماوە: {remainingMarketDebt.toLocaleString()}</div>
+          </div>
+        </div>
+
+        {/* کۆی دیاری / هەدیە */}
+        <div className="bg-yellow-50/80 p-4 rounded-2xl border border-yellow-300 shadow-sm flex items-center gap-3.5 hover:shadow-md transition">
+          <div className="p-3 bg-yellow-200 text-yellow-800 rounded-xl shrink-0">
+            <Gift size={20} />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-xs text-yellow-900 mb-0.5 font-bold truncate">کۆی دیاری / هەدیە</div>
+            <div className="text-lg font-black text-yellow-800 tracking-tight" dir="ltr">
+              {totalGiftsAll.toLocaleString()} <span className="text-xs font-bold">دانە</span>
+            </div>
+            <div className="text-[11px] text-yellow-700 mt-0.5 truncate">
+              مەندووب: {totalGiftsRep} | کاشڤان: {totalGiftsCashvan}
+            </div>
           </div>
         </div>
       </div>
@@ -1320,14 +1394,22 @@ export default function LedgerView() {
 
                           {/* Items Count in Invoice */}
                           <td className="px-4 py-4 text-center">
-                            <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold ${
-                              group.itemsCount > 1 
-                                ? 'bg-indigo-100 text-indigo-700 border border-indigo-200' 
-                                : 'bg-slate-100 text-slate-600'
-                            }`}>
-                              <Layers size={12} />
-                              <span>{group.itemsCount} کاڵا</span>
-                            </span>
+                            <div className="flex flex-col items-center gap-1">
+                              <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold ${
+                                group.itemsCount > 1 
+                                  ? 'bg-indigo-100 text-indigo-700 border border-indigo-200' 
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}>
+                                <Layers size={12} />
+                                <span>{group.itemsCount} کاڵا</span>
+                              </span>
+                              {group.giftCount > 0 && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-black bg-amber-100 text-amber-800 border border-amber-300">
+                                  <Gift size={11} />
+                                  <span>{group.giftCount} دیاری</span>
+                                </span>
+                              )}
+                            </div>
                           </td>
 
                           {/* Grand Total Amount for Invoice */}
@@ -1393,6 +1475,25 @@ export default function LedgerView() {
                                     کۆی وەسڵەکە: {group.totalAmount.toLocaleString()} د.ع
                                   </span>
                                 </div>
+
+                                {group.giftCount > 0 && (
+                                  <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs">
+                                    <div className="font-black text-amber-900 flex items-center gap-1.5 mb-1.5">
+                                      <Gift size={14} className="text-amber-700" />
+                                      <span>دیارییەکانی ئەم وەسڵە ({group.giftCount} دانە):</span>
+                                    </div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {group.gifts.map((g, gi) => (
+                                        <span
+                                          key={`${g.name}-${gi}`}
+                                          className="bg-white border border-amber-300 text-amber-900 font-bold px-2.5 py-1 rounded-lg"
+                                        >
+                                          {g.name}: {g.quantity} {g.unit === 'packet' ? 'پاکەت' : 'کارتۆن'}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
 
                                 <div className="divide-y divide-slate-100">
                                   {group.items.map((item, idx) => (
@@ -1497,6 +1598,14 @@ export default function LedgerView() {
                             <span className="text-[10px] text-slate-400 font-normal mr-1.5">
                               ({d.channel})
                             </span>
+                          )}
+                          {(d.giftCount || 0) > 0 && !d.isDeleted && (
+                            <div className="mt-1">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-800 border border-amber-300">
+                                <Gift size={10} />
+                                <span>{d.giftCount} دیاری</span>
+                              </span>
+                            </div>
                           )}
                           {d.isDeleted && <div className="text-[10px] text-red-500 mt-1">لە لایەن: {d.deletedBy}</div>}
                         </td>

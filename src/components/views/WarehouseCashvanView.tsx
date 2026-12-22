@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { collection, query, onSnapshot, addDoc, doc, updateDoc, deleteDoc, getDoc, setDoc, orderBy } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreErrors';
@@ -12,6 +12,7 @@ import {
   mergeCashvanInventoryItems,
   upsertCashvanInventoryEntry
 } from '../../lib/invoiceSync';
+import { normalizeKurdishArabicText } from '../../lib/similaritySearch';
 
 export default function WarehouseCashvanView() {
   const [items, setItems] = useState<Item[]>([]);
@@ -160,39 +161,92 @@ export default function WarehouseCashvanView() {
     return () => unsub();
   }, [selectedCashvan]);
 
-  const addToCart = (item: Item) => {
+  const aggregatedWarehouseItems = useMemo(() => {
+    const map = new Map<string, Item & { totalCartons: number; totalPackets: number }>();
+    items.forEach(item => {
+      const rawName = (item.name || '').trim();
+      if (!rawName) return;
+      const normKey = normalizeKurdishArabicText(rawName).toLowerCase();
+
+      const cTotal = item.cartonQuantity !== undefined ? Number(item.cartonQuantity) : (item.unitType === 'carton' ? Number(item.quantity || 0) : 0);
+      const pTotal = item.packetQuantity !== undefined ? Number(item.packetQuantity) : (item.unitType === 'packet' ? Number(item.quantity || 0) : 0);
+      const qtyVal = (cTotal > 0 || pTotal > 0) ? (cTotal > 0 ? cTotal : pTotal) : Number(item.quantity || 0);
+
+      if (!map.has(normKey)) {
+        map.set(normKey, {
+          ...item,
+          name: rawName,
+          totalCartons: cTotal,
+          totalPackets: pTotal,
+          quantity: cTotal > 0 ? cTotal : (pTotal > 0 ? pTotal : qtyVal)
+        });
+      } else {
+        const ag = map.get(normKey)!;
+        ag.totalCartons += cTotal;
+        ag.totalPackets += pTotal;
+        ag.quantity = (ag.totalCartons > 0 || ag.totalPackets > 0)
+          ? (ag.totalCartons > 0 ? ag.totalCartons : ag.totalPackets)
+          : (Number(ag.quantity || 0) + Number(item.quantity || 0));
+        if (item.cartonSellingPrice) ag.cartonSellingPrice = item.cartonSellingPrice;
+        if (item.packetSellingPrice) ag.packetSellingPrice = item.packetSellingPrice;
+        if (item.cartonCostPrice) ag.cartonCostPrice = item.cartonCostPrice;
+        if (item.packetCostPrice) ag.packetCostPrice = item.packetCostPrice;
+        if (item.sellingPrice) ag.sellingPrice = item.sellingPrice;
+        if (item.costPrice) ag.costPrice = item.costPrice;
+        if (item.cartonWholesalePrice) ag.cartonWholesalePrice = item.cartonWholesalePrice;
+        if (item.packetWholesalePrice) ag.packetWholesalePrice = item.packetWholesalePrice;
+      }
+    });
+    return Array.from(map.values()).sort(
+      (a, b) => ((b.totalCartons > 0 || b.totalPackets > 0 || (b.quantity || 0) > 0) ? 1 : 0) - ((a.totalCartons > 0 || a.totalPackets > 0 || (a.quantity || 0) > 0) ? 1 : 0)
+    );
+  }, [items]);
+
+  const addToCart = (item: Item & { totalCartons?: number; totalPackets?: number }) => {
+    const unit: 'carton' | 'packet' = item.packetSellingPrice && !item.cartonSellingPrice ? 'packet' : 'carton';
+    const maxAvail = unit === 'packet'
+      ? (item.totalPackets !== undefined && (item.totalPackets > 0 || (item.totalCartons || 0) > 0) ? item.totalPackets : (item.quantity || 0))
+      : (item.totalCartons !== undefined && (item.totalCartons > 0 || (item.totalPackets || 0) > 0) ? item.totalCartons : (item.quantity || 0));
+    const checkQty = maxAvail > 0 ? maxAvail : (item.quantity || 0);
+
     setCart(prev => {
       const existing = prev.find(p => p.item.id === item.id);
       if (existing) {
-        if (existing.quantity >= (item.quantity || 0)) {
+        if (existing.quantity >= checkQty) {
           alert('بڕی زیاتر لە کۆگا بەردەست نییە');
           return prev;
         }
         return prev.map(p => p.item.id === item.id ? { ...p, quantity: p.quantity + 1 } : p);
       }
-      if ((item.quantity || 0) <= 0) {
+      if (checkQty <= 0) {
         alert('ئەم کاڵایە لە کۆگا بەردەست نییە');
         return prev;
       }
-      const unit = item.packetSellingPrice && !item.cartonSellingPrice ? 'packet' : 'carton';
       return [...prev, { item, quantity: 1, unit }];
     });
   };
 
   const updateQuantity = (itemId: string, qty: number, unit?: 'carton' | 'packet') => {
-    const item = items.find(i => i.id === itemId);
+    const item = aggregatedWarehouseItems.find(i => i.id === itemId) || items.find(i => i.id === itemId);
     if (!item) return;
-    
+
+    const targetUnit = unit || cart.find(c => c.item.id === itemId)?.unit || 'carton';
+    const agItem = item as Item & { totalCartons?: number; totalPackets?: number };
+    const maxAvail = targetUnit === 'packet'
+      ? (agItem.totalPackets !== undefined ? agItem.totalPackets : (item.quantity || 0))
+      : (agItem.totalCartons !== undefined ? agItem.totalCartons : (item.quantity || 0));
+    const checkQty = maxAvail > 0 ? maxAvail : (item.quantity || 0);
+
     setCart(prev => {
       const cleanQty = Math.round(qty * 100) / 100;
       if (cleanQty <= 0) {
         return prev.filter(p => p.item.id !== itemId);
       }
-      if (cleanQty > (item.quantity || 0)) {
-        alert(`بڕی داواکراو لە کۆگا بەردەست نییە (تەنها ${item.quantity || 0} هەیە)`);
+      if (cleanQty > checkQty) {
+        alert(`بڕی داواکراو لە کۆگا بەردەست نییە (تەنها ${checkQty} هەیە)`);
         return prev;
       }
-      return prev.map(p => p.item.id === itemId ? { ...p, quantity: cleanQty, unit: unit || p.unit } : p);
+      return prev.map(p => p.item.id === itemId ? { ...p, quantity: cleanQty, unit: targetUnit } : p);
     });
   };
 
@@ -350,25 +404,18 @@ export default function WarehouseCashvanView() {
 
       const docRef = await addDoc(collection(db, 'cashvan_transfers'), transferData);
 
-      // Deduct from warehouse stock and add to isolated cashvan inventory
-      for (const cartItem of cart) {
-        // 1. Deduct from warehouse
-        const itemRef = doc(db, 'items', cartItem.item.id);
-        const itemSnap = await getDoc(itemRef);
-        if (itemSnap.exists()) {
-          const curData = itemSnap.data();
-          const currentTotal = curData.quantity || 0;
-          const newQty = Math.max(0, currentTotal - cartItem.quantity);
-          const updatePayload: any = { quantity: newQty };
-          if (cartItem.unit === 'carton' && curData.cartonQuantity !== undefined) {
-            updatePayload.cartonQuantity = Math.max(0, (curData.cartonQuantity || 0) - cartItem.quantity);
-          } else if (cartItem.unit === 'packet' && curData.packetQuantity !== undefined) {
-            updatePayload.packetQuantity = Math.max(0, (curData.packetQuantity || 0) - cartItem.quantity);
-          }
-          await updateDoc(itemRef, updatePayload);
-        }
+      // Deduct from warehouse stock across matching batches and add to isolated cashvan inventory
+      await deductWarehouseStock(
+        cart.map(c => ({
+          itemId: c.item.id,
+          name: c.item.name,
+          quantity: c.quantity,
+          unit: c.unit
+        }))
+      );
 
-        // 2. Add to isolated cashvan inventory (merges by normalized name + unit)
+      for (const cartItem of cart) {
+        // Add to isolated cashvan inventory (merges by normalized name + unit)
         await upsertCashvanInventoryEntry({
           cashvanName: selectedCashvan,
           itemId: cartItem.item.id,
@@ -928,9 +975,13 @@ export default function WarehouseCashvanView() {
 
   const pendingRequisitions = requisitions.filter(r => r.status === 'pending' || r.status === 'preparing');
 
-  const filteredItems = items.filter(item => 
-    item.name.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  const filteredItems = useMemo(() => {
+    if (!searchTerm.trim()) return aggregatedWarehouseItems;
+    const q = normalizeKurdishArabicText(searchTerm.trim()).toLowerCase();
+    return aggregatedWarehouseItems.filter(item =>
+      normalizeKurdishArabicText(item.name || '').toLowerCase().includes(q)
+    );
+  }, [aggregatedWarehouseItems, searchTerm]);
 
   return (
     <div className="space-y-6">
@@ -1026,13 +1077,21 @@ export default function WarehouseCashvanView() {
                   <div>
                     <div className="font-bold text-xs text-slate-800">{item.name}</div>
                     <div className="text-[11px] text-slate-500 mt-0.5">
-                      ماوە لە کۆگا: <strong className="text-indigo-600">{item.quantity || 0} {item.packetSellingPrice && !item.cartonSellingPrice ? 'پاکەت' : 'کارتۆن'}</strong>
+                      ماوە لە کۆگا:{' '}
+                      <strong className="text-indigo-600">
+                        {item.totalCartons > 0 || item.totalPackets > 0
+                          ? [
+                              item.totalCartons > 0 ? `${item.totalCartons} کارتۆن` : '',
+                              item.totalPackets > 0 ? `${item.totalPackets} پاکەت` : ''
+                            ].filter(Boolean).join(' و ')
+                          : `${item.quantity || 0} ${item.packetSellingPrice && !item.cartonSellingPrice ? 'پاکەت' : 'کارتۆن'}`}
+                      </strong>
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => addToCart(item)}
-                    disabled={(item.quantity || 0) <= 0}
+                    disabled={(item.totalCartons <= 0 && item.totalPackets <= 0 && (item.quantity || 0) <= 0)}
                     className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-600 hover:text-white text-indigo-700 font-bold rounded-lg text-xs transition disabled:opacity-40 flex items-center gap-1"
                   >
                     <Plus size={14} />
@@ -1570,15 +1629,25 @@ export default function WarehouseCashvanView() {
                   />
                 </div>
                 <div className="max-h-40 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100 bg-slate-50">
-                  {items
-                    .filter(i => !editSearchTerm || i.name.toLowerCase().includes(editSearchTerm.toLowerCase()))
+                  {aggregatedWarehouseItems
+                    .filter(i => {
+                      if (!editSearchTerm.trim()) return true;
+                      const q = normalizeKurdishArabicText(editSearchTerm.trim()).toLowerCase();
+                      return normalizeKurdishArabicText(i.name || '').toLowerCase().includes(q);
+                    })
                     .slice(0, 10)
                     .map((item) => (
                       <div key={item.id} className="p-2 flex items-center justify-between hover:bg-white text-xs">
                         <div>
                           <div className="font-bold text-slate-800">{item.name}</div>
                           <div className="text-[10px] text-slate-500">
-                            مەخزەن: {item.quantity || 0}
+                            مەخزەن:{' '}
+                            {item.totalCartons > 0 || item.totalPackets > 0
+                              ? [
+                                  item.totalCartons > 0 ? `${item.totalCartons} کارتۆن` : '',
+                                  item.totalPackets > 0 ? `${item.totalPackets} پاکەت` : ''
+                                ].filter(Boolean).join(' و ')
+                              : (item.quantity || 0)}
                           </div>
                         </div>
                         <button

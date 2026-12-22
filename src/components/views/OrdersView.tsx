@@ -2887,11 +2887,6 @@ export default function OrdersView({
                             کۆگا: {item.totalCartons > 0 ? `${item.totalCartons} کارتۆن` : ''} {item.totalPackets > 0 ? `${item.totalPackets} پاکەت` : ''}
                           </span>
                         )}
-                        {item.invoicesCount > 1 && (
-                          <span className="bg-indigo-50 text-indigo-700 border border-indigo-100 px-1.5 py-0.5 rounded font-bold text-[10px]">
-                            {item.invoicesCount} وەسڵ
-                          </span>
-                        )}
                         {currentGiftQty > 0 && (
                           <span className="bg-yellow-200 text-yellow-900 px-1.5 py-0.5 rounded-md font-black text-[10px]">
                             {currentGiftQty} هەدیە

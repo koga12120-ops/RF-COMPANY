@@ -427,11 +427,14 @@ export default function AdminCashvanView() {
       let packets = 0;
       let gifts = 0;
       userOrders.forEach(o => {
+        if (o.status === 'deleted') return;
         (o.items || []).forEach(it => {
           const qty = Number(it.quantity) || 0;
+          const explicitGift = Number(it.giftQuantity ?? it.giftQty ?? 0) || 0;
+          const isGiftLine = Boolean(it.isGift || (it.name && String(it.name).includes('(هەدیە)')) || Number(it.price) === 0);
           if (it.unit === 'packet') packets += qty;
           else cartons += qty;
-          gifts += Number(it.giftQuantity) || (it.isGift ? qty : 0);
+          gifts += isGiftLine ? (qty > 0 ? qty : explicitGift) : explicitGift;
         });
       });
 
@@ -466,9 +469,11 @@ export default function AdminCashvanView() {
       userSales.forEach(s => {
         (s.items || []).forEach(it => {
           const qty = Number(it.quantity) || 0;
+          const explicitGift = Number(it.giftQuantity ?? it.giftQty ?? 0) || 0;
+          const isGiftLine = Boolean(it.isGift || (it.name && String(it.name).includes('(هەدیە)')) || Number(it.price) === 0);
           if (it.unit === 'packet') packets += qty;
           else cartons += qty;
-          gifts += Number(it.giftQuantity) || (it.isGift ? qty : 0);
+          gifts += isGiftLine ? (qty > 0 ? qty : explicitGift) : explicitGift;
         });
       });
 
@@ -568,13 +573,38 @@ export default function AdminCashvanView() {
   }, [transfers, selectedCashvanFilter, searchTerm]);
 
   // Gift extraction helpers
+  const getItemGiftCount = (item: any): number => {
+    if (!item) return 0;
+    const qty = Number(item.quantity) || 0;
+    const explicitGift = Number(item.giftQuantity ?? item.giftQty ?? 0) || 0;
+    const isGiftLine = Boolean(
+      item.isGift ||
+      (item.name && String(item.name).includes('(هەدیە)')) ||
+      Number(item.price) === 0
+    );
+    if (isGiftLine) {
+      return qty > 0 ? qty : explicitGift;
+    }
+    return explicitGift;
+  };
+
   const extractGiftsFromItems = (itemList: any[]) => {
-    return (itemList || []).filter(i => i.isGift || (i.name && i.name.includes('(هەدیە)')) || i.price === 0);
+    const gifts: any[] = [];
+    (itemList || []).forEach(i => {
+      const count = getItemGiftCount(i);
+      if (count > 0) {
+        gifts.push({
+          ...i,
+          quantity: count,
+          name: String(i.name || '').replace(' (هەدیە)', '').trim()
+        });
+      }
+    });
+    return gifts;
   };
 
   const getGiftTotalCount = (itemList: any[]) => {
-    const giftItems = extractGiftsFromItems(itemList);
-    return giftItems.reduce((sum, g) => sum + (g.quantity || 0), 0);
+    return (itemList || []).reduce((sum, item) => sum + getItemGiftCount(item), 0);
   };
 
   // KPI Calculations
@@ -589,8 +619,8 @@ export default function AdminCashvanView() {
   const repCompletedOrders = orders.filter(o => o.status === 'completed');
   const repCompletedTotal = repCompletedOrders.reduce((sum, o) => sum + (o.totalAmount || 0), 0);
 
-  const repTotalGifts = orders.reduce((sum, o) => sum + getGiftTotalCount(o.items), 0);
-  const repPendingGifts = repPendingOrders.reduce((sum, o) => sum + getGiftTotalCount(o.items), 0);
+  const repTotalGifts = orders.filter(o => o.status !== 'deleted').reduce((sum, o) => sum + getGiftTotalCount(o.items), 0);
+  const repPendingGifts = repPendingOrders.filter(o => o.status !== 'deleted').reduce((sum, o) => sum + getGiftTotalCount(o.items), 0);
 
   const cvCashSales = sales.filter(s => s.status !== 'deleted' && s.paymentType === 'cash');
   const cvCashTotal = cvCashSales.reduce((sum, s) => sum + (s.totalAmount || 0), 0);
@@ -1809,14 +1839,14 @@ export default function AdminCashvanView() {
 
     daySales.forEach(s => {
       (s.items || []).forEach(item => {
-        const isGift = item.isGift || (item.name && item.name.includes('(هەدیە)')) || item.price === 0;
-        if (isGift && (item.quantity || 0) > 0) {
+        const giftCount = getItemGiftCount(item);
+        if (giftCount > 0) {
           dayGifts.push({
             id: s.id,
             marketName: s.marketName,
             invoiceNo: s.invoiceNo,
-            name: item.name.replace(' (هەدیە)', ''),
-            quantity: item.quantity,
+            name: String(item.name || '').replace(' (هەدیە)', '').trim(),
+            quantity: giftCount,
             unit: item.unit
           });
         }
@@ -1825,14 +1855,14 @@ export default function AdminCashvanView() {
 
     dayOrders.forEach(o => {
       (o.items || []).forEach(item => {
-        const isGift = item.isGift || (item.name && item.name.includes('(هەدیە)')) || item.price === 0;
-        if (isGift && (item.quantity || 0) > 0) {
+        const giftCount = getItemGiftCount(item);
+        if (giftCount > 0) {
           dayGifts.push({
             id: o.id,
             marketName: o.marketName,
             invoiceNo: o.invoiceId || o.invoiceNo || o.id.slice(-6),
-            name: item.name.replace(' (هەدیە)', ''),
-            quantity: item.quantity,
+            name: String(item.name || '').replace(' (هەدیە)', '').trim(),
+            quantity: giftCount,
             unit: item.unit
           });
         }
@@ -2017,7 +2047,7 @@ export default function AdminCashvanView() {
 
       (order.items || []).forEach(item => {
         const qty = Number(item.quantity) || 0;
-        const giftQty = Number(item.giftQuantity) || (item.isGift ? qty : 0);
+        const giftQty = getItemGiftCount(item);
         const isPacket = item.unit === 'packet';
         const itemCartons = isPacket ? 0 : qty;
         const itemPackets = isPacket ? qty : 0;
@@ -2086,8 +2116,8 @@ export default function AdminCashvanView() {
 
       (sale.items || []).forEach(item => {
         const qty = Number(item.quantity) || 0;
-        const isGift = item.isGift || (item.name && item.name.includes('(هەدیە)')) || item.price === 0;
-        const giftQty = isGift ? qty : 0;
+        const isGift = Boolean(item.isGift || (item.name && String(item.name).includes('(هەدیە)')) || Number(item.price) === 0);
+        const giftQty = getItemGiftCount(item);
         const isPacket = item.unit === 'packet';
         const itemCartons = isPacket ? 0 : qty;
         const itemPackets = isPacket ? qty : 0;
@@ -2817,6 +2847,17 @@ export default function AdminCashvanView() {
                         <span className="text-slate-500">کارتۆن و ئۆردەر:</span>
                         <span className="font-bold text-slate-700 font-mono">{u.cartons} کارتۆن ({u.ordersCount} ئۆردەر)</span>
                       </div>
+                      {(u.gifts || 0) > 0 && (
+                        <div className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-100">
+                          <span className="text-amber-700 font-bold flex items-center gap-1">
+                            <Gift size={12} />
+                            دیاری / هەدیە:
+                          </span>
+                          <span className="font-black text-amber-800 bg-amber-100 px-2 py-0.5 rounded-full font-mono">
+                            {u.gifts} دانە
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg bg-emerald-50 text-emerald-700 text-xs font-bold border border-emerald-200/70">
@@ -3212,6 +3253,17 @@ export default function AdminCashvanView() {
                         <span className="text-slate-500">کارتۆن و وەسڵ:</span>
                         <span className="font-bold text-slate-700 font-mono">{u.cartons} کارتۆن ({u.salesCount} وەسڵ)</span>
                       </div>
+                      {(u.gifts || 0) > 0 && (
+                        <div className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-100">
+                          <span className="text-amber-700 font-bold flex items-center gap-1">
+                            <Gift size={12} />
+                            دیاری / هەدیە:
+                          </span>
+                          <span className="font-black text-amber-800 bg-amber-100 px-2 py-0.5 rounded-full font-mono">
+                            {u.gifts} دانە
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg bg-emerald-50 text-emerald-700 text-xs font-bold border border-emerald-200/70">

@@ -1130,11 +1130,6 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
                           لە کۆگا: {item.totalCartons > 0 ? `${item.totalCartons} کارتۆن` : ''} {item.totalPackets > 0 ? `${item.totalPackets} پاکەت` : ''}
                         </span>
                       )}
-                      {item.invoicesCount > 1 && (
-                        <span className="text-[10px] text-indigo-700 bg-indigo-50 border border-indigo-100 px-1.5 py-0.5 rounded font-bold">
-                          کۆی {item.invoicesCount} وەسڵ
-                        </span>
-                      )}
                     </div>
                   </div>
 
