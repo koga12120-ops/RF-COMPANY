@@ -402,6 +402,7 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
       }
 
       // 3. Save Cashvan Return Record
+      const returnDate = Date.now();
       const newReturnRecord: CashvanReturn = {
         id: '',
         returnNo,
@@ -409,12 +410,25 @@ export default function CashvanSalesView({ onlyPreorder = false }: { onlyPreorde
         cashvanId: auth.currentUser?.uid || '',
         items: returnItems,
         totalValue,
-        date: Date.now(),
+        date: returnDate,
         notes: returnNotes.trim()
       };
 
       const docRef = await addDoc(collection(db, 'cashvan_returns'), newReturnRecord);
       newReturnRecord.id = docRef.id;
+
+      // Also record in transactions ledger so it appears immediately in دەفتەری حسابات
+      const itemsSummary = returnItems.map(it => `${it.name} (${it.quantity} ${it.unit === 'packet' ? 'پاکەت' : 'کارتۆن'})`).join('، ');
+      await addDoc(collection(db, 'transactions'), {
+        type: 'cashvan_return',
+        amount: totalValue,
+        date: returnDate,
+        cashvanName: activeCashvanName,
+        relatedEntityId: activeCashvanName,
+        invoiceNo: returnNo,
+        receivedBy: activeCashvanName,
+        description: `گەڕاندنەوەی کاڵا لە کاشڤانەوە بۆ کۆگا: ${itemsSummary}${returnNotes.trim() ? ` | تێبینی: ${returnNotes.trim()}` : ''}`
+      });
 
       setReturnCart([]);
       setReturnNotes('');

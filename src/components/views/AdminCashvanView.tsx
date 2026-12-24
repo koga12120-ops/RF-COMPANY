@@ -16,8 +16,17 @@ import {
 import { db, auth } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreErrors';
 import { renameRepOrCashvan, syncAllRepsAndCashvans } from '../../lib/syncHelper';
-import { restoreWarehouseStock, restoreCashvanSaleInventory, syncCashvanSaleInventoryEdit, deleteCashvanSaleTransactions } from '../../lib/invoiceSync';
-import { CashvanSale, CashvanTransfer, Order, Transaction, Market, Item, SalesRep } from '../../types';
+import {
+  restoreWarehouseStock,
+  deductWarehouseStock,
+  restoreCashvanSaleInventory,
+  syncCashvanSaleInventoryEdit,
+  deleteCashvanSaleTransactions,
+  mergeCashvanInventoryItems,
+  deductFromMergedCashvanInventory,
+  upsertCashvanInventoryEntry
+} from '../../lib/invoiceSync';
+import { CashvanSale, CashvanTransfer, Order, Transaction, Market, Item, SalesRep, CashvanReturn, CashvanReturnItem } from '../../types';
 import { 
   Plus,
   Truck, 
@@ -53,7 +62,8 @@ import {
   ChevronDown,
   ChevronUp,
   Phone,
-  ArrowUpDown
+  ArrowUpDown,
+  Undo2
 } from 'lucide-react';
 import { 
   format, 
@@ -84,7 +94,16 @@ export default function AdminCashvanView() {
   const [items, setItems] = useState<Item[]>([]);
   const [reps, setReps] = useState<SalesRep[]>([]);
   const [cashvans, setCashvans] = useState<any[]>([]);
+  const [vanInventoryDocs, setVanInventoryDocs] = useState<any[]>([]);
+  const [cashvanReturns, setCashvanReturns] = useState<CashvanReturn[]>([]);
   const [loading, setLoading] = useState(true);
+
+  // Admin Cashvan Return-to-Warehouse States
+  const [showReturnModal, setShowReturnModal] = useState(false);
+  const [returnCashvanName, setReturnCashvanName] = useState('');
+  const [returnQuantities, setReturnQuantities] = useState<Record<string, string>>({});
+  const [returnNotes, setReturnNotes] = useState('');
+  const [deletingReturn, setDeletingReturn] = useState<CashvanReturn | null>(null);
 
   // Cashvan Accounts Management States
   const [showAddCVModal, setShowAddCVModal] = useState(false);
@@ -258,6 +277,28 @@ export default function AdminCashvanView() {
       (error) => handleFirestoreError(error, OperationType.GET, 'cashvans')
     );
 
+    // 9. Cashvan Inventory (for returning items back to warehouse)
+    const unsubVanInv = onSnapshot(
+      query(collection(db, 'cashvan_inventory')),
+      (snapshot) => {
+        const data: any[] = [];
+        snapshot.forEach(docSnap => data.push({ id: docSnap.id, ...docSnap.data() }));
+        setVanInventoryDocs(data);
+      },
+      (error) => handleFirestoreError(error, OperationType.GET, 'cashvan_inventory')
+    );
+
+    // 10. Cashvan Returns History
+    const unsubReturns = onSnapshot(
+      query(collection(db, 'cashvan_returns')),
+      (snapshot) => {
+        const data: CashvanReturn[] = [];
+        snapshot.forEach(docSnap => data.push({ id: docSnap.id, ...docSnap.data() } as CashvanReturn));
+        setCashvanReturns(data.sort((a, b) => (b.date || 0) - (a.date || 0)));
+      },
+      (error) => handleFirestoreError(error, OperationType.GET, 'cashvan_returns')
+    );
+
     return () => {
       unsubOrders();
       unsubSales();
@@ -267,6 +308,8 @@ export default function AdminCashvanView() {
       unsubItems();
       unsubReps();
       unsubCV();
+      unsubVanInv();
+      unsubReturns();
     };
   }, []);
 
@@ -477,6 +520,10 @@ export default function AdminCashvanView() {
         });
       });
 
+      const userReturns = cashvanReturns.filter(r => (r.cashvanName || '').trim() === user.name.trim());
+      const returnedQty = userReturns.reduce((sum, r) => sum + (r.items || []).reduce((s, it) => s + (Number(it.quantity) || 0), 0), 0);
+      const returnedValue = userReturns.reduce((sum, r) => sum + (Number(r.totalValue) || 0), 0);
+
       return {
         ...user,
         totalAmount,
@@ -487,10 +534,186 @@ export default function AdminCashvanView() {
         accountedCount: accountedSales.length,
         cartons,
         packets,
-        gifts
+        gifts,
+        returnedQty,
+        returnedValue,
+        returnsCount: userReturns.length
       };
     });
-  }, [unifiedUsers, sales]);
+  }, [unifiedUsers, sales, cashvanReturns]);
+
+  // Merged van inventory for the currently selected return Cashvan
+  const selectedReturnVanItems = useMemo(() => {
+    const cleanTarget = returnCashvanName.trim().toLowerCase();
+    if (!cleanTarget) return [];
+    const matching = vanInventoryDocs.filter(
+      d => (d.cashvanName || '').trim().toLowerCase() === cleanTarget
+    );
+    return mergeCashvanInventoryItems(matching).filter(it => Number(it.quantity || 0) > 0);
+  }, [vanInventoryDocs, returnCashvanName]);
+
+  const filteredCashvanReturns = useMemo(() => {
+    return cashvanReturns.filter(ret => {
+      const matchCv = selectedCashvanFilter === 'all' || ret.cashvanName === selectedCashvanFilter;
+      return matchCv;
+    });
+  }, [cashvanReturns, selectedCashvanFilter]);
+
+  const handleOpenReturnModal = (cashvanName?: string) => {
+    const initialCv = cashvanName || (selectedCashvanFilter !== 'all' ? selectedCashvanFilter : (unifiedUsers[0]?.name || ''));
+    setReturnCashvanName(initialCv);
+    setReturnQuantities({});
+    setReturnNotes('');
+    setShowReturnModal(true);
+  };
+
+  const handleProcessAdminReturn = async () => {
+    if (!returnCashvanName.trim()) {
+      alert('تکایە کاشڤانێک دیاری بکە');
+      return;
+    }
+
+    const entriesToReturn: { vanItem: any; quantity: number; unit: 'carton' | 'packet'; price: number }[] = [];
+    for (const vItem of selectedReturnVanItems) {
+      const rawVal = returnQuantities[vItem.id];
+      const qty = Number(rawVal);
+      if (!rawVal || !Number.isFinite(qty) || qty <= 0) continue;
+      const maxAvail = Number(vItem.quantity || 0);
+      if (qty > maxAvail) {
+        alert(`بڕی گەڕاندنەوە بۆ (${vItem.name}) نابێت لە بڕی ناو ڤان (${maxAvail}) زیاتر بێت.`);
+        return;
+      }
+      const unit: 'carton' | 'packet' = vItem.unit === 'packet' ? 'packet' : 'carton';
+      const price = Number(
+        unit === 'packet'
+          ? (vItem.packetSellingPrice || vItem.sellingPrice || vItem.packetCostPrice || vItem.costPrice || vItem.price || 0)
+          : (vItem.cartonSellingPrice || vItem.sellingPrice || vItem.cartonCostPrice || vItem.costPrice || vItem.price || 0)
+      );
+      entriesToReturn.push({ vanItem: vItem, quantity: qty, unit, price });
+    }
+
+    if (entriesToReturn.length === 0) {
+      alert('تکایە لانیکەم بڕێک بۆ گەڕاندنەوە بنووسە');
+      return;
+    }
+
+    setIsProcessing(true);
+    try {
+      const returnDate = Date.now();
+      const returnNo = `RET-${returnDate.toString().slice(-6)}`;
+      const returnItems: CashvanReturnItem[] = entriesToReturn.map(e => ({
+        itemId: e.vanItem.itemId || e.vanItem.id,
+        name: e.vanItem.name,
+        quantity: e.quantity,
+        unit: e.unit,
+        price: e.price,
+        barcode: e.vanItem.barcode || ''
+      }));
+      const totalValue = returnItems.reduce((sum, it) => sum + (it.price * it.quantity), 0);
+
+      // 1. Deduct from Cashvan's van inventory (merged docs, keep 0-stock docs)
+      for (const entry of entriesToReturn) {
+        await deductFromMergedCashvanInventory(entry.vanItem, entry.quantity);
+      }
+
+      // 2. Restore returned quantities back into Warehouse `items` collection
+      await restoreWarehouseStock(
+        returnItems.map(it => ({
+          itemId: it.itemId,
+          name: it.name,
+          quantity: it.quantity,
+          unit: it.unit || 'carton'
+        }))
+      );
+
+      // 3. Record in `cashvan_returns`
+      await addDoc(collection(db, 'cashvan_returns'), {
+        returnNo,
+        cashvanName: returnCashvanName.trim(),
+        cashvanId: '',
+        items: returnItems,
+        totalValue,
+        date: returnDate,
+        notes: returnNotes.trim(),
+        receivedBy: 'بەڕێوەبەر'
+      });
+
+      // 4. Record in `transactions` ledger so it appears in دەفتەری حسابات
+      const itemsSummary = returnItems.map(it => `${it.name} (${it.quantity} ${it.unit === 'packet' ? 'پاکەت' : 'کارتۆن'})`).join('، ');
+      await addDoc(collection(db, 'transactions'), {
+        type: 'cashvan_return',
+        amount: totalValue,
+        date: returnDate,
+        cashvanName: returnCashvanName.trim(),
+        relatedEntityId: returnCashvanName.trim(),
+        invoiceNo: returnNo,
+        receivedBy: 'بەڕێوەبەر',
+        description: `گەڕاندنەوەی کاڵا لە کاشڤانەوە بۆ کۆگا: ${itemsSummary}${returnNotes.trim() ? ` | تێبینی: ${returnNotes.trim()}` : ''}`
+      });
+
+      setShowReturnModal(false);
+      setReturnQuantities({});
+      setReturnNotes('');
+      alert('کاڵاکان بە سەرکەوتوویی گەڕێندرانەوە ناو کۆگا و لە دەفتەری حسابات و حسابی کاشڤان تۆمار کران.');
+    } catch (err) {
+      console.error('Error returning cashvan stock to warehouse:', err);
+      handleFirestoreError(err, OperationType.UPDATE, 'cashvan_inventory');
+      alert('هەڵەیەک ڕوویدا لە کاتی گەڕاندنەوەی کاڵا بۆ کۆگا');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const confirmDeleteCashvanReturn = async () => {
+    if (!deletingReturn) return;
+    setIsProcessing(true);
+    try {
+      const retItems = deletingReturn.items || [];
+      // 1. Deduct back from warehouse `items`
+      await deductWarehouseStock(
+        retItems.map(it => ({
+          itemId: it.itemId,
+          name: it.name,
+          quantity: Number(it.quantity) || 0,
+          unit: it.unit || 'carton'
+        }))
+      );
+
+      // 2. Restore back into Cashvan's `cashvan_inventory`
+      for (const it of retItems) {
+        const matchedWh = items.find(w => w.id === it.itemId) || items.find(w => (w.name || '').trim() === (it.name || '').trim());
+        await upsertCashvanInventoryEntry({
+          cashvanName: deletingReturn.cashvanName,
+          itemId: it.itemId,
+          name: it.name,
+          quantityDelta: Number(it.quantity) || 0,
+          unit: it.unit || 'carton',
+          itemObj: matchedWh || { name: it.name, sellingPrice: it.price, cartonSellingPrice: it.price }
+        });
+      }
+
+      // 3. Delete matching transaction doc(s) from ledger
+      if (deletingReturn.returnNo) {
+        const qTr = query(collection(db, 'transactions'), where('invoiceNo', '==', deletingReturn.returnNo));
+        const trSnap = await getDocs(qTr);
+        for (const d of trSnap.docs) {
+          if (d.data().type === 'cashvan_return') {
+            await deleteDoc(d.ref);
+          }
+        }
+      }
+
+      // 4. Delete cashvan_returns doc
+      await deleteDoc(doc(db, 'cashvan_returns', deletingReturn.id));
+      setDeletingReturn(null);
+      alert('تۆماری گەڕاندنەوە سڕایەوە و کاڵاکان گەڕانەوە ناو ڤانی کاشڤان.');
+    } catch (err) {
+      console.error('Error deleting cashvan return:', err);
+      alert('هەڵەیەک ڕوویدا لە سڕینەوەی تۆماری گەڕاندنەوە');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
 
   // Filtered Orders (Reps)
   const filteredOrders = useMemo(() => {
@@ -3171,7 +3394,7 @@ export default function AdminCashvanView() {
                   سەرجەم فرۆشەکانی کاشڤان ڕاستەوخۆ دەچنە بەشی حیسابات و لە دەفتەری حیسابات و نەقد/قەرز تۆمار دەکرێن.
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {selectedCashvanFilter !== 'all' && (
                   <button
                     onClick={() => setSelectedCashvanFilter('all')}
@@ -3180,6 +3403,13 @@ export default function AdminCashvanView() {
                     پیشاندانی سەرجەمیان
                   </button>
                 )}
+                <button
+                  onClick={() => handleOpenReturnModal()}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold rounded-xl shadow-xs transition"
+                >
+                  <Undo2 size={15} />
+                  <span>گەڕاندنەوەی کاڵا بۆ کۆگا</span>
+                </button>
                 <button
                   onClick={() => setShowAddCVModal(true)}
                   className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-xs transition"
@@ -3264,11 +3494,31 @@ export default function AdminCashvanView() {
                           </span>
                         </div>
                       )}
+                      {((u as any).returnedQty || 0) > 0 && (
+                        <div className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-100">
+                          <span className="text-teal-700 font-bold flex items-center gap-1">
+                            <Undo2 size={12} />
+                            گەڕاوە بۆ کۆگا:
+                          </span>
+                          <span className="font-black text-teal-800 bg-teal-100 px-2 py-0.5 rounded-full font-mono">
+                            {(u as any).returnedQty} دانە
+                          </span>
+                        </div>
+                      )}
                     </div>
 
-                    <div className="flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg bg-emerald-50 text-emerald-700 text-xs font-bold border border-emerald-200/70">
-                      <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
-                      <span>ڕاستەوخۆ لە حیسابات تۆمارکراوە</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenReturnModal(u.name);
+                        }}
+                        className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-teal-50 hover:bg-teal-600 text-teal-700 hover:text-white text-xs font-bold border border-teal-200 transition"
+                      >
+                        <Undo2 size={13} />
+                        <span>گەڕاندنەوە بۆ کۆگا</span>
+                      </button>
                     </div>
                   </div>
                 );
@@ -3510,6 +3760,97 @@ export default function AdminCashvanView() {
                           <Truck size={32} className="text-slate-300" />
                           <span>هیچ فرۆشتنێکی کاشڤان نەدۆزرایەوە</span>
                         </div>
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Cashvan Returns History inside Cashvan Accounting Tab */}
+          <section className="bg-white rounded-2xl shadow-sm border border-teal-200 overflow-hidden">
+            <div className="p-4 border-b border-teal-100 bg-teal-50/70 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-teal-600 text-white rounded-xl">
+                  <Undo2 size={18} />
+                </div>
+                <div>
+                  <h3 className="font-black text-teal-950 text-sm">
+                    کاڵا گەڕاوەکانی کاشڤان بۆ کۆگا ({filteredCashvanReturns.length})
+                  </h3>
+                  <div className="text-[11px] text-teal-700">
+                    سەرجەم ئەو کاڵایانەی لە ڤانەوە گەڕێندراونەتەوە کۆگا و لە دەفتەری حسابات تۆمارکراون
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleOpenReturnModal()}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold rounded-xl transition shadow-2xs"
+              >
+                <Undo2 size={14} />
+                <span>گەڕاندنەوەی نوێ</span>
+              </button>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-right text-xs">
+                <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-100">
+                  <tr>
+                    <th className="p-3.5">ژمارە</th>
+                    <th className="p-3.5">بەروار</th>
+                    <th className="p-3.5">کاشڤان</th>
+                    <th className="p-3.5">کاڵا گەڕاوەکان</th>
+                    <th className="p-3.5">بەها</th>
+                    <th className="p-3.5">تێبینی</th>
+                    <th className="p-3.5 text-center">کردار</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredCashvanReturns.map((ret) => (
+                    <tr key={ret.id} className="hover:bg-teal-50/30 transition">
+                      <td className="p-3.5 font-mono font-bold text-teal-800" dir="ltr">
+                        {ret.returnNo || ret.id.slice(-6)}
+                      </td>
+                      <td className="p-3.5 font-mono text-slate-500" dir="ltr">
+                        {format(ret.date, 'yyyy-MM-dd HH:mm')}
+                      </td>
+                      <td className="p-3.5 font-bold text-slate-900">{ret.cashvanName}</td>
+                      <td className="p-3.5">
+                        <div className="flex flex-wrap gap-1">
+                          {(ret.items || []).map((it, idx) => (
+                            <span
+                              key={`${ret.id}-${idx}`}
+                              className="px-2 py-0.5 bg-teal-50 border border-teal-200 text-teal-900 rounded-md font-bold"
+                            >
+                              {it.name}: {it.quantity} {it.unit === 'packet' ? 'پاکەت' : 'کارتۆن'}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                      <td className="p-3.5 font-mono font-black text-teal-700" dir="ltr">
+                        {(ret.totalValue || 0).toLocaleString()} د.ع
+                      </td>
+                      <td className="p-3.5 text-slate-500 max-w-[180px] truncate">
+                        {ret.notes || '-'}
+                      </td>
+                      <td className="p-3.5 text-center">
+                        <button
+                          type="button"
+                          onClick={() => setDeletingReturn(ret)}
+                          className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg transition"
+                          title="سڕینەوەی گەڕاندنەوە و گەڕاندنەوەی کاڵا بۆ ڤان"
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {filteredCashvanReturns.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="p-8 text-center text-slate-400 font-bold">
+                        هیچ گەڕاندنەوەیەکی کاڵا تۆمار نەکراوە
                       </td>
                     </tr>
                   )}
@@ -4101,19 +4442,29 @@ export default function AdminCashvanView() {
                 </div>
               </div>
 
-              {/* Cashvan Filter Dropdown */}
-              <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-xl border border-slate-200 shadow-2xs">
-                <Truck size={16} className="text-indigo-600 shrink-0" />
-                <select
-                  value={selectedCashvanFilter}
-                  onChange={(e) => setSelectedCashvanFilter(e.target.value)}
-                  className="bg-transparent text-xs font-bold text-slate-800 outline-none cursor-pointer"
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleOpenReturnModal()}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold rounded-xl shadow-2xs transition"
                 >
-                  <option value="all">سەرجەم کاشڤانەکان ({unifiedUsers.length})</option>
-                  {unifiedUsers.map(c => (
-                    <option key={`transfer-cv-${c.name}`} value={c.name}>{c.name}</option>
-                  ))}
-                </select>
+                  <Undo2 size={15} />
+                  <span>گەڕاندنەوەی کاڵا بۆ کۆگا</span>
+                </button>
+                {/* Cashvan Filter Dropdown */}
+                <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-xl border border-slate-200 shadow-2xs">
+                  <Truck size={16} className="text-indigo-600 shrink-0" />
+                  <select
+                    value={selectedCashvanFilter}
+                    onChange={(e) => setSelectedCashvanFilter(e.target.value)}
+                    className="bg-transparent text-xs font-bold text-slate-800 outline-none cursor-pointer"
+                  >
+                    <option value="all">سەرجەم کاشڤانەکان ({unifiedUsers.length})</option>
+                    {unifiedUsers.map(c => (
+                      <option key={`transfer-cv-${c.name}`} value={c.name}>{c.name}</option>
+                    ))}
+                  </select>
+                </div>
               </div>
             </div>
 
@@ -5386,6 +5737,186 @@ export default function AdminCashvanView() {
           { label: 'کۆی بەها', value: `${(deletingTransfer.totalValue || 0).toLocaleString()} د.ع` }
         ] : []}
       />
+
+      <ConfirmModal
+        isOpen={!!deletingReturn}
+        onClose={() => setDeletingReturn(null)}
+        onConfirm={confirmDeleteCashvanReturn}
+        title="سڕینەوەی تۆماری گەڕاندنەوەی کاڵا"
+        message="ئایا دڵنیایت؟ بە سڕینەوەی ئەم تۆمارە، کاڵاکان لە کۆگا کەم دەکرێنەوە و دەگەڕێنەوە ناو ڤانی کاشڤانەکە."
+        itemName={deletingReturn?.returnNo || deletingReturn?.cashvanName}
+        details={deletingReturn ? [
+          { label: 'کاشڤان', value: deletingReturn.cashvanName },
+          { label: 'بەها', value: `${(deletingReturn.totalValue || 0).toLocaleString()} د.ع` }
+        ] : []}
+      />
+
+      {/* Admin Return Cashvan Goods to Warehouse Modal */}
+      {showReturnModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          dir="rtl"
+          onClick={() => !isProcessing && setShowReturnModal(false)}
+        >
+          <div
+            className="bg-white w-full max-w-2xl rounded-3xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 py-4 bg-teal-600 text-white">
+              <div className="flex items-center gap-2.5">
+                <Undo2 size={20} />
+                <div>
+                  <h3 className="font-black text-base">گەڕاندنەوەی کاڵای کاشڤان بۆ کۆگا</h3>
+                  <p className="text-[11px] text-teal-100">
+                    کاڵا لە ڤان کەم دەکرێتەوە، لە کۆگا زیاد دەبێتەوە، و لە دەفتەری حسابات و حسابی کاشڤان تۆمار دەکرێت
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isProcessing}
+                onClick={() => setShowReturnModal(false)}
+                className="p-1.5 hover:bg-white/15 rounded-xl transition"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto flex-1">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  هەڵبژاردنی کاشڤان *
+                </label>
+                <select
+                  value={returnCashvanName}
+                  onChange={(e) => {
+                    setReturnCashvanName(e.target.value);
+                    setReturnQuantities({});
+                  }}
+                  disabled={isProcessing}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-bold text-slate-800 outline-none focus:ring-2 focus:ring-teal-500"
+                >
+                  <option value="">-- کاشڤانێک دیاری بکە --</option>
+                  {unifiedUsers.map((u) => (
+                    <option key={`ret-opt-${u.name}`} value={u.name}>
+                      {u.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {returnCashvanName && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-black text-slate-700">
+                      کاڵاکانی ناو ڤانی {returnCashvanName} ({selectedReturnVanItems.length})
+                    </h4>
+                  </div>
+
+                  {selectedReturnVanItems.length === 0 ? (
+                    <div className="p-8 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-200 text-xs font-bold text-slate-400">
+                      هیچ کاڵایەک لەناو ڤانی ئەم کاشڤانە نییە
+                    </div>
+                  ) : (
+                    <div className="border border-slate-200 rounded-2xl divide-y divide-slate-100 max-h-72 overflow-y-auto">
+                      {selectedReturnVanItems.map((vItem) => {
+                        const unitLabel = vItem.unit === 'packet' ? 'پاکەت' : 'کارتۆن';
+                        const maxQty = Number(vItem.quantity || 0);
+                        const val = returnQuantities[vItem.id] || '';
+                        return (
+                          <div
+                            key={vItem.id}
+                            className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-slate-50"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-bold text-sm text-slate-900 truncate">
+                                {vItem.name}
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                لە ڤان هەیە:{' '}
+                                <strong className="text-teal-700 font-mono">
+                                  {maxQty} {unitLabel}
+                                </strong>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <input
+                                type="number"
+                                min="0"
+                                max={maxQty}
+                                step="any"
+                                inputMode="decimal"
+                                placeholder="0"
+                                value={val}
+                                disabled={isProcessing}
+                                onChange={(e) =>
+                                  setReturnQuantities((prev) => ({
+                                    ...prev,
+                                    [vItem.id]: e.target.value
+                                  }))
+                                }
+                                className="w-24 px-2.5 py-1.5 border border-slate-300 rounded-xl text-center font-mono font-black text-sm focus:ring-2 focus:ring-teal-500 outline-none"
+                                dir="ltr"
+                              />
+                              <button
+                                type="button"
+                                disabled={isProcessing}
+                                onClick={() =>
+                                  setReturnQuantities((prev) => ({
+                                    ...prev,
+                                    [vItem.id]: String(maxQty)
+                                  }))
+                                }
+                                className="px-2.5 py-1.5 bg-teal-50 hover:bg-teal-100 text-teal-700 rounded-xl text-[11px] font-bold border border-teal-200 transition"
+                              >
+                                هەمووی
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  تێبینی (ئارەزوومەندانە)
+                </label>
+                <input
+                  type="text"
+                  value={returnNotes}
+                  disabled={isProcessing}
+                  onChange={(e) => setReturnNotes(e.target.value)}
+                  placeholder="هۆکاری گەڕاندنەوە یان تێبینی..."
+                  className="w-full px-3.5 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium focus:ring-2 focus:ring-teal-500 outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-4 bg-slate-50 border-t border-slate-200 flex items-center gap-2.5">
+              <button
+                type="button"
+                disabled={isProcessing || !returnCashvanName}
+                onClick={handleProcessAdminReturn}
+                className="flex-1 flex items-center justify-center gap-2 py-2.5 bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white rounded-xl text-sm font-black transition active:scale-[0.98]"
+              >
+                <Check size={17} />
+                <span>{isProcessing ? 'خەریکی تۆمارکردنە...' : 'تۆمارکردن و گەڕاندنەوە بۆ کۆگا'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={isProcessing}
+                onClick={() => setShowReturnModal(false)}
+                className="px-4 py-2.5 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-xl text-sm font-bold transition"
+              >
+                پاشگەزبوونەوە
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

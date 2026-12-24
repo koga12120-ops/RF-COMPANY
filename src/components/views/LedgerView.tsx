@@ -38,6 +38,7 @@ export default function LedgerView() {
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [orders, setOrders] = useState<any[]>([]);
   const [cashvanSales, setCashvanSales] = useState<any[]>([]);
+  const [cashvanReturns, setCashvanReturns] = useState<any[]>([]);
   const [deletingDeal, setDeletingDeal] = useState<any | null>(null);
   const [editingDeal, setEditingDeal] = useState<any | null>(null);
   const [editAmount, setEditAmount] = useState('');
@@ -61,7 +62,7 @@ export default function LedgerView() {
   const [isSubmittingExpense, setIsSubmittingExpense] = useState(false);
   const [expenseSuccessMsg, setExpenseSuccessMsg] = useState('');
 
-  const [dealFilterType, setDealFilterType] = useState<'all' | 'cash' | 'debt' | 'company' | 'market' | 'warehouse' | 'expense'>('all');
+  const [dealFilterType, setDealFilterType] = useState<'all' | 'cash' | 'debt' | 'company' | 'market' | 'warehouse' | 'expense' | 'cashvan_return'>('all');
   const [dealFilterName, setDealFilterName] = useState('all');
   const [dealFilterRep, setDealFilterRep] = useState('all');
   const [searchDealTerm, setSearchDealTerm] = useState('');
@@ -119,10 +120,25 @@ export default function LedgerView() {
       }
     );
 
+    const unsubReturns = onSnapshot(
+      collection(db, 'cashvan_returns'),
+      (snapshot) => {
+        const rets: any[] = [];
+        snapshot.forEach(doc => {
+          rets.push({ id: doc.id, ...doc.data() });
+        });
+        setCashvanReturns(rets);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, 'cashvan_returns');
+      }
+    );
+
     return () => {
       unsubTrans();
       unsubOrders();
       unsubCashvan();
+      unsubReturns();
     };
   }, []);
 
@@ -253,11 +269,12 @@ export default function LedgerView() {
     const t = transactions.filter(tr => isAll ? true : isWithinInterval(tr.date, { start: start!, end: end! }));
     const o = orders.filter(ord => (ord.status === 'completed' || ord.status === 'deleted') && (isAll ? true : isWithinInterval(ord.timestamp, { start: start!, end: end! })));
     const c = cashvanSales.filter(cv => (cv.status === 'accounted' || cv.status === 'deleted') && (isAll ? true : isWithinInterval(cv.date || cv.timestamp, { start: start!, end: end! })));
+    const r = cashvanReturns.filter(ret => isAll ? true : isWithinInterval(ret.date || Date.now(), { start: start!, end: end! }));
 
-    return { t, o, c };
-  }, [activeTab, timeFilter, archiveYear, archiveMonth, archiveDay, transactions, orders, cashvanSales]);
+    return { t, o, c, r };
+  }, [activeTab, timeFilter, archiveYear, archiveMonth, archiveDay, transactions, orders, cashvanSales, cashvanReturns]);
 
-  const { t: fTrans, o: fOrders, c: fCashvan } = filteredData;
+  const { t: fTrans, o: fOrders, c: fCashvan, r: fCashvanReturns } = filteredData;
 
   const getItemGiftCount = (item: any): number => {
     if (!item) return 0;
@@ -377,6 +394,7 @@ export default function LedgerView() {
       }
 
       const isExp = t.type === 'expense';
+      const isCashvanReturn = t.type === 'cashvan_return';
       const isCompany = ['company_paid_debt', 'company_cash', 'company_debt'].includes(t.type);
       const isDebt = t.type === 'debt' || t.type === 'market_debt' || (t as any).paymentType === 'debt' || (t as any).paymentStatus === 'debt';
 
@@ -385,6 +403,10 @@ export default function LedgerView() {
       if (isExp) {
         displayType = 'خەرجی';
         dealCategory = 'expense';
+      } else if (isCashvanReturn) {
+        displayType = 'گەڕاوەی کاشڤان';
+        dealCategory = 'cashvan_return';
+        if (invKey) seenInvoices.add(invKey);
       } else if (isCompany) {
         if (t.type === 'company_paid_debt') displayType = 'دانەوەی کۆمپانیا';
         else if (t.type === 'company_debt') displayType = 'قەرزی کۆمپانیا';
@@ -404,16 +426,48 @@ export default function LedgerView() {
         rawItem: t,
         type: displayType,
         dealCategory: dealCategory,
-        channel: t.cashvanName ? 'کاشڤان' : ((t as any).repName ? 'مەندووب' : 'سەرەکی'),
-        entityType: isExp ? 'expense' : (isCompany ? 'company' : 'market'),
-        entityName: isExp ? (t.description || t.category || 'خەرجی') : (t.relatedEntityId || t.description || 'مارکێت'),
+        channel: (isCashvanReturn || t.cashvanName) ? 'کاشڤان' : ((t as any).repName ? 'مەندووب' : 'سەرەکی'),
+        entityType: isExp ? 'expense' : (isCashvanReturn ? 'cashvan_return' : (isCompany ? 'company' : 'market')),
+        entityName: isExp ? (t.description || t.category || 'خەرجی') : (t.relatedEntityId || t.cashvanName || t.description || 'مارکێت'),
         personName: isExp 
           ? (t.receivedBy || 'بەڕێوەبەر') 
-          : (t.cashvanName || (t as any).repName || (isCompany ? 'کۆمپانیا' : 'بەڕێوەبەر')),
+          : (isCashvanReturn ? (t.receivedBy || 'بەڕێوەبەر') : (t.cashvanName || (t as any).repName || (isCompany ? 'کۆمپانیا' : 'بەڕێوەبەر'))),
         amount: t.amount || 0,
         date: t.date,
-        invoiceNumber: t.invoiceNo ? `#${t.invoiceNo}` : (isExp ? `EXP-${t.id.slice(-4).toUpperCase()}` : ((isCompany ? 'COMP-' : 'TRN-') + t.id.slice(-4).toUpperCase())),
+        invoiceNumber: t.invoiceNo ? `#${t.invoiceNo}` : (isExp ? `EXP-${t.id.slice(-4).toUpperCase()}` : (isCashvanReturn ? `RET-${t.id.slice(-4).toUpperCase()}` : ((isCompany ? 'COMP-' : 'TRN-') + t.id.slice(-4).toUpperCase()))),
         invoiceNo: t.invoiceNo,
+        isDeleted: false,
+        deletedBy: ''
+      });
+    });
+
+    // 4. Historical Cashvan Returns (if not already present via transactions)
+    fCashvanReturns.forEach(ret => {
+      const retNo = ret.returnNo ? String(ret.returnNo).trim() : '';
+      if (retNo && seenInvoices.has(retNo)) return;
+      if (retNo) seenInvoices.add(retNo);
+
+      const itemsSummary = (ret.items || [])
+        .map((it: any) => `${it.name} (${it.quantity} ${it.unit === 'packet' ? 'پاکەت' : 'کارتۆن'})`)
+        .join('، ');
+
+      list.push({
+        id: ret.id,
+        sourceCollection: 'cashvan_returns',
+        rawItem: {
+          ...ret,
+          description: `گەڕاندنەوەی کاڵا لە کاشڤانەوە بۆ کۆگا: ${itemsSummary}${ret.notes ? ` | تێبینی: ${ret.notes}` : ''}`
+        },
+        type: 'گەڕاوەی کاشڤان',
+        dealCategory: 'cashvan_return',
+        channel: 'کاشڤان',
+        entityType: 'cashvan_return',
+        entityName: ret.cashvanName || 'کاشڤان',
+        personName: ret.receivedBy || 'بەڕێوەبەر',
+        amount: ret.totalValue || 0,
+        date: ret.date || Date.now(),
+        invoiceNumber: retNo ? `#${retNo}` : (`RET-${ret.id.slice(-4).toUpperCase()}`),
+        invoiceNo: retNo || undefined,
         isDeleted: false,
         deletedBy: ''
       });
@@ -427,6 +481,8 @@ export default function LedgerView() {
         list = list.filter(d => d.dealCategory === 'debt' || d.type === 'قەرز');
       } else if (dealFilterType === 'expense') {
         list = list.filter(d => d.entityType === 'expense' || d.dealCategory === 'expense');
+      } else if (dealFilterType === 'cashvan_return') {
+        list = list.filter(d => d.dealCategory === 'cashvan_return' || d.entityType === 'cashvan_return');
       } else if (dealFilterType === 'company') {
         list = list.filter(d => d.entityType === 'company' || d.dealCategory === 'company');
       } else if (dealFilterType === 'market') {
@@ -456,11 +512,13 @@ export default function LedgerView() {
 
     list.sort((a, b) => b.date - a.date);
     return list;
-  }, [fTrans, fOrders, fCashvan, dealFilterType, dealFilterName, dealFilterRep, searchDealTerm]);
+  }, [fTrans, fOrders, fCashvan, fCashvanReturns, dealFilterType, dealFilterName, dealFilterRep, searchDealTerm]);
 
   const dealsTotalAmount = useMemo(() => {
-    return deals.filter(d => !d.isDeleted).reduce((acc, d) => acc + (d.amount || 0), 0);
-  }, [deals]);
+    return deals
+      .filter(d => !d.isDeleted && (dealFilterType === 'cashvan_return' || d.dealCategory !== 'cashvan_return'))
+      .reduce((acc, d) => acc + (d.amount || 0), 0);
+  }, [deals, dealFilterType]);
 
   // Group deals by invoice number so multiple items in the same invoice are cleanly unified
   const invoiceGroups = useMemo(() => {
@@ -1312,6 +1370,7 @@ export default function LedgerView() {
                 <option value="all">هەموو جۆرەکان</option>
                 <option value="cash">نەقد</option>
                 <option value="debt">قەرز</option>
+                <option value="cashvan_return">گەڕاوەی کاشڤان</option>
                 <option value="expense">خەرجییەکان</option>
                 <option value="company">کۆمپانیاکان</option>
                 <option value="market">مارکێت/کۆگا</option>
@@ -1382,6 +1441,7 @@ export default function LedgerView() {
                           <td className="px-4 py-4">
                             <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${
                               group.isDeleted ? 'bg-red-100 text-red-700' :
+                              group.type === 'گەڕاوەی کاشڤان' ? 'bg-teal-100 text-teal-800 border border-teal-200' :
                               group.type === 'خەرجی' ? 'bg-rose-100 text-rose-800 border border-rose-200' :
                               group.type === 'نەقد' ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' :
                               group.type === 'قەرز' ? 'bg-blue-100 text-blue-800 border border-blue-200' :
@@ -1586,6 +1646,7 @@ export default function LedgerView() {
                         <td className="px-4 py-4">
                           <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${
                             d.isDeleted ? 'bg-red-100 text-red-700' :
+                            d.type === 'گەڕاوەی کاشڤان' ? 'bg-teal-100 text-teal-800 border border-teal-200' :
                             d.type === 'خەرجی' ? 'bg-rose-100 text-rose-800 border border-rose-200' :
                             d.type === 'نەقد' ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' :
                             d.type === 'قەرز' ? 'bg-blue-100 text-blue-800 border border-blue-200' :
